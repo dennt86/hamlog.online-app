@@ -1,6 +1,18 @@
+import java.io.File
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+}
+
+val releaseSigningDirectory = System.getenv("LOCALAPPDATA")?.let { file("$it/HAMLOG/release-signing") }
+    ?: file("${System.getProperty("user.home")}/.local/share/hamlog/release-signing")
+val releaseSigningPropertiesFile = File(releaseSigningDirectory, "keystore.properties")
+val releaseSigningProperties = Properties().apply {
+    if (releaseSigningPropertiesFile.isFile) {
+        releaseSigningPropertiesFile.inputStream().use { load(it) }
+    }
 }
 
 android {
@@ -10,8 +22,8 @@ android {
         applicationId = "online.hamlog.mobile"
         minSdk = 24
         targetSdk = 36
-        versionCode = 77
-        versionName = "1.7.48"
+        versionCode = 78
+        versionName = "1.7.49"
     }
     compileOptions {
         isCoreLibraryDesugaringEnabled = true
@@ -19,10 +31,30 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
+    signingConfigs {
+        if (releaseSigningPropertiesFile.isFile) {
+            create("releaseLocal") {
+                val keystorePath = releaseSigningProperties.getProperty("storeFile")
+                    ?: error("storeFile is missing in the local HAMLOG release-signing properties")
+                storeFile = File(releaseSigningDirectory, keystorePath)
+                storePassword = releaseSigningProperties.getProperty("storePassword")
+                    ?: error("storePassword is missing in the local HAMLOG release-signing properties")
+                keyAlias = releaseSigningProperties.getProperty("keyAlias")
+                    ?: error("keyAlias is missing in the local HAMLOG release-signing properties")
+                keyPassword = releaseSigningProperties.getProperty("keyPassword")
+                    ?: error("keyPassword is missing in the local HAMLOG release-signing properties")
+            }
+        }
+    }
     buildTypes {
         getByName("release") {
-            // Local test release is non-debuggable; use a production signing key before distribution.
-            signingConfig = signingConfigs.getByName("debug")
+            // The developer's private key is deliberately kept outside the synced project.
+            // Clean checkouts retain the debug fallback for reproducible local builds.
+            signingConfig = if (releaseSigningPropertiesFile.isFile) {
+                signingConfigs.getByName("releaseLocal")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 }

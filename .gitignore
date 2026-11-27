@@ -6,6 +6,7 @@ app/build/
 local.properties
 *.apk
 !HAMLOG-Online-1.7.48.apk
+!HAMLOG-Online-1.7.49.apk
 /*.png
 /*.jpg
 /*.webp
