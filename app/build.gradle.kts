@@ -22,8 +22,8 @@ android {
         applicationId = "online.hamlog.mobile"
         minSdk = 24
         targetSdk = 36
-        versionCode = 78
-        versionName = "1.7.49"
+        versionCode = 79
+        versionName = "1.7.50"
     }
     compileOptions {
         isCoreLibraryDesugaringEnabled = true

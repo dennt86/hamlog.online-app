@@ -3,9 +3,13 @@ package online.hamlog.mobile
 import android.app.Activity
 import android.app.AlertDialog
 import android.app.Dialog
+import android.app.PendingIntent
 import android.content.Intent
 import android.content.ContentValues
+import android.content.Context
+import android.content.BroadcastReceiver
 import android.content.pm.PackageManager
+import android.content.pm.PackageInstaller
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -51,6 +55,10 @@ import java.util.concurrent.Executors
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.KeyStore
+import java.security.MessageDigest
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
 
 private inline fun <T> HttpURLConnection.useConnection(block: (HttpURLConnection) -> T): T = try {
     block(this)
@@ -702,6 +710,7 @@ class MainActivity : Activity() {
                 SectionItem(R.drawable.fa_comment_alt, "Новости", "Обновления платформы", "https://hamlog.online/news/"),
                 SectionItem(R.drawable.fa_question_circle, "Вопросы и ответы", url = "https://hamlog.online/qa"),
                 SectionItem(R.drawable.fa_mobile_alt, "О приложении", "Версия, назначение и сведения о HAMLOG Online", action = "about_app"),
+                SectionItem(R.drawable.fa_file_download, "Обновление приложения", "Проверить и установить новую версию", action = "app_update"),
                 SectionItem(R.drawable.fa_info, "О проекте HAMLOG", url = "https://hamlog.online/about")
             )
         )
@@ -750,6 +759,7 @@ class MainActivity : Activity() {
                         when (item.action) {
                             "agent" -> startActivity(Intent(this@MainActivity, AgentActivity::class.java))
                             "about_app" -> showAboutApp()
+                            "app_update" -> checkForAppUpdate()
                             else -> navigate(item.url)
                         }
                     }
@@ -962,6 +972,7 @@ class MainActivity : Activity() {
             "Если компьютера нет, приёмник Agent запускать не нужно: создайте связь через «Новую QSO». Для отправки нужен подключённый ключ HAMLOG. Без интернета сохраните завершённую связь кнопкой «Сохранить на телефоне и отправить позже» — QSO хранится в зашифрованной очереди на этом устройстве. Когда сеть появится, откройте очередь и отправьте запись вручную. В фоне приложение не отправляет QSO автоматически. Если ответ HAMLOG потерялся, сначала проверьте журнал, прежде чем отправлять запись повторно.\n\n" +
             "ДАННЫЕ И ДОСТУПЫ\n" +
             "Журнал и карточки загружаются из вашего аккаунта HAMLOG. Сессия сайта хранится на устройстве. Ключ Agent проверяется HAMLOG и защищён хранилищем Android. Доступ к файлам, геолокации или микрофону запрашивается только при использовании соответствующей функции.\n\n" +
+            "Обновление приложения: «Все разделы» → «Обновление приложения».\n\n" +
             "Поддержка: меню «Ещё» → «Поддержка»."
         android.app.AlertDialog.Builder(this)
             .setTitle("О приложении")
@@ -978,6 +989,249 @@ class MainActivity : Activity() {
                 }
                 show()
             }
+    }
+
+    private data class AppUpdate(
+        val version: String,
+        val apkUrl: String,
+        val sha256: String?,
+        val notes: String,
+    )
+
+    private var pendingUpdateInstall: File? = null
+
+    private fun checkForAppUpdate() {
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Проверка обновлений")
+            .setMessage("Проверяю официальный GitHub-релиз HAMLOG Online…")
+            .setNegativeButton("Отмена", null)
+            .create()
+        dialog.show()
+        downloadExecutor.execute {
+            val result = runCatching { fetchLatestUpdate() }
+            mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                dialog.dismiss()
+                result.fold(
+                    onSuccess = { update ->
+                        if (update == null) {
+                            AlertDialog.Builder(this)
+                                .setTitle("Обновлений нет")
+                                .setMessage("У вас установлена последняя версия HAMLOG Online.")
+                                .setPositiveButton("Понятно", null)
+                                .show()
+                        } else {
+                            val notes = update.notes.take(800).trim()
+                            AlertDialog.Builder(this)
+                                .setTitle("Доступна версия ${update.version}")
+                                .setMessage(buildString {
+                                    append("Загрузить обновление с GitHub и открыть системное подтверждение установки?")
+                                    if (notes.isNotEmpty()) append("\n\nИзменения:\n").append(notes)
+                                })
+                                .setNegativeButton("Позже", null)
+                                .setPositiveButton("Скачать и установить") { _, _ -> downloadAndInstallUpdate(update) }
+                                .show()
+                        }
+                    },
+                    onFailure = { error ->
+                        AlertDialog.Builder(this)
+                            .setTitle("Не удалось проверить обновления")
+                            .setMessage(error.message ?: "Проверьте подключение к интернету и повторите попытку.")
+                            .setPositiveButton("Повторить") { _, _ -> checkForAppUpdate() }
+                            .setNegativeButton("Закрыть", null)
+                            .show()
+                    }
+                )
+            }
+        }
+    }
+
+    private fun fetchLatestUpdate(): AppUpdate? {
+        val api = URL(GITHUB_LATEST_RELEASE)
+        val payload = api.openConnection() as HttpURLConnection
+        val release = payload.useConnection { connection ->
+            connection.requestMethod = "GET"
+            connection.connectTimeout = 12_000
+            connection.readTimeout = 15_000
+            connection.setRequestProperty("Accept", "application/vnd.github+json")
+            connection.setRequestProperty("User-Agent", "HAMLOG-Online-Android")
+            if (connection.responseCode !in 200..299) throw IOException("GitHub вернул HTTP ${connection.responseCode}.")
+            connection.inputStream.bufferedReader(Charsets.UTF_8).use { JSONObject(it.readText()) }
+        }
+        if (release.optBoolean("draft", true) || release.optBoolean("prerelease", true)) {
+            throw IOException("Последняя публикация ещё не является стабильным релизом.")
+        }
+        val tag = release.optString("tag_name")
+        val version = tag.removePrefix("v")
+        if (!version.matches(Regex("\\d+(?:\\.\\d+){1,3}"))) throw IOException("Неверный номер версии релиза.")
+        val current = packageManager.getPackageInfo(packageName, 0).versionName.orEmpty()
+        if (compareVersions(version, current) <= 0) return null
+
+        val assets = release.optJSONArray("assets") ?: throw IOException("В релизе нет APK-файла.")
+        val apkName = "HAMLOG-Online-$version.apk"
+        val asset = (0 until assets.length()).asSequence()
+            .map { assets.getJSONObject(it) }
+            .firstOrNull { it.optString("name") == apkName }
+            ?: throw IOException("В релизе не найден $apkName.")
+        val apkUrl = asset.optString("browser_download_url")
+        val uri = Uri.parse(apkUrl)
+        if (uri.scheme != "https" || uri.host != "github.com") throw IOException("APK указан на недоверенном адресе.")
+        val digest = asset.optString("digest").removePrefix("sha256:").takeIf { it.matches(Regex("[a-fA-F0-9]{64}")) }
+        return AppUpdate(version, apkUrl, digest, release.optString("body"))
+    }
+
+    private fun compareVersions(first: String, second: String): Int {
+        val a = first.split('.').map { it.toIntOrNull() ?: 0 }
+        val b = second.removePrefix("v").split('.').map { it.toIntOrNull() ?: 0 }
+        for (index in 0 until maxOf(a.size, b.size)) {
+            val compared = (a.getOrElse(index) { 0 }).compareTo(b.getOrElse(index) { 0 })
+            if (compared != 0) return compared
+        }
+        return 0
+    }
+
+    private fun downloadAndInstallUpdate(update: AppUpdate) {
+        val progress = AlertDialog.Builder(this)
+            .setTitle("Загрузка обновления")
+            .setMessage("Загружаю ${update.version} с GitHub…")
+            .setNegativeButton("Отмена", null)
+            .create()
+        progress.show()
+        downloadExecutor.execute {
+            val result = runCatching { downloadAndVerifyUpdate(update) }
+            mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                progress.dismiss()
+                result.fold(
+                    onSuccess = { installUpdate(it) },
+                    onFailure = { error ->
+                        AlertDialog.Builder(this)
+                            .setTitle("Обновление не загружено")
+                            .setMessage(error.message ?: "Проверьте интернет и попробуйте ещё раз.")
+                            .setPositiveButton("Понятно", null)
+                            .show()
+                    }
+                )
+            }
+        }
+    }
+
+    private fun downloadAndVerifyUpdate(update: AppUpdate): File {
+        val directory = File(filesDir, "updates").apply { if (!exists() && !mkdirs()) throw IOException("Не удалось подготовить каталог обновления.") }
+        val apk = File(directory, "hamlog-${update.version}.apk")
+        val connection = (URL(update.apkUrl).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 15_000
+            readTimeout = 30_000
+            instanceFollowRedirects = true
+            setRequestProperty("User-Agent", "HAMLOG-Online-Android")
+        }
+        val digest = MessageDigest.getInstance("SHA-256")
+        connection.useConnection { conn ->
+            if (conn.responseCode !in 200..299) throw IOException("GitHub вернул HTTP ${conn.responseCode} при загрузке APK.")
+            val finalUri = Uri.parse(conn.url.toString())
+            if (finalUri.scheme != "https" || finalUri.host !in setOf("github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com")) {
+                throw IOException("Загрузка была перенаправлена на недоверенный сервер.")
+            }
+            val expectedLength = conn.contentLengthLong
+            if (expectedLength > MAX_UPDATE_APK_BYTES) throw IOException("Размер APK превышает допустимый предел.")
+            var total = 0L
+            conn.inputStream.use { input ->
+                FileOutputStream(apk).use { output ->
+                    val buffer = ByteArray(16 * 1024)
+                    while (true) {
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        total += count
+                        if (total > MAX_UPDATE_APK_BYTES) throw IOException("Размер APK превышает допустимый предел.")
+                        digest.update(buffer, 0, count)
+                        output.write(buffer, 0, count)
+                    }
+                }
+            }
+            if (expectedLength >= 0 && total != expectedLength) throw IOException("Загрузка APK завершилась не полностью.")
+        }
+        val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+        if (update.sha256 != null && !actualSha.equals(update.sha256, ignoreCase = true)) {
+            apk.delete()
+            throw IOException("Контрольная сумма APK не совпала; установка отменена.")
+        }
+        val signingFlags = if (Build.VERSION.SDK_INT >= 28) {
+            PackageManager.GET_SIGNING_CERTIFICATES
+        } else {
+            @Suppress("DEPRECATION") PackageManager.GET_SIGNATURES
+        }
+        val archive = packageManager.getPackageArchiveInfo(apk.absolutePath, signingFlags)
+            ?: run { apk.delete(); throw IOException("Загруженный файл не является Android-приложением.") }
+        if (archive.packageName != packageName) {
+            apk.delete()
+            throw IOException("APK принадлежит другому приложению; установка отменена.")
+        }
+        if (archive.versionName != update.version) {
+            apk.delete()
+            throw IOException("Номер версии APK не совпадает с версией релиза.")
+        }
+        val installed = packageManager.getPackageInfo(packageName, signingFlags)
+        val archiveVersionCode = if (Build.VERSION.SDK_INT >= 28) archive.longVersionCode else archive.versionCode.toLong()
+        val installedVersionCode = if (Build.VERSION.SDK_INT >= 28) installed.longVersionCode else installed.versionCode.toLong()
+        if (archiveVersionCode <= installedVersionCode) {
+            apk.delete()
+            throw IOException("Версия загруженного APK не новее установленной.")
+        }
+        val archivedSignatures = if (Build.VERSION.SDK_INT >= 28) {
+            archive.signingInfo?.apkContentsSigners?.map { it.toCharsString() }?.toSet().orEmpty()
+        } else {
+            @Suppress("DEPRECATION") archive.signatures?.map { it.toCharsString() }?.toSet().orEmpty()
+        }
+        val installedSignatures = if (Build.VERSION.SDK_INT >= 28) {
+            installed.signingInfo?.apkContentsSigners?.map { it.toCharsString() }?.toSet().orEmpty()
+        } else {
+            @Suppress("DEPRECATION") installed.signatures?.map { it.toCharsString() }?.toSet().orEmpty()
+        }
+        if (archivedSignatures.isEmpty() || installedSignatures.isEmpty() || archivedSignatures != installedSignatures) {
+            apk.delete()
+            throw IOException("Подпись APK отличается от установленной версии; обновление отклонено.")
+        }
+        return apk
+    }
+
+    private fun installUpdate(apk: File) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+            pendingUpdateInstall = apk
+            val settings = Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName"))
+            startActivityForResult(settings, UPDATE_PERMISSION_REQUEST)
+            Toast.makeText(this, "Разрешите установку обновлений для HAMLOG Online, затем подтвердите установку.", Toast.LENGTH_LONG).show()
+            return
+        }
+        try {
+            val installer = packageManager.packageInstaller
+            val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
+                setAppPackageName(packageName)
+            }
+            val sessionId = installer.createSession(params)
+            installer.openSession(sessionId).use { session ->
+                apk.inputStream().use { input ->
+                    session.openWrite("hamlog-update.apk", 0, apk.length()).use { output ->
+                        input.copyTo(output)
+                        session.fsync(output)
+                    }
+                }
+                val callback = Intent(this, UpdateInstallReceiver::class.java)
+                val pending = PendingIntent.getBroadcast(
+                    this,
+                    UPDATE_INSTALL_REQUEST,
+                    callback,
+                    PendingIntent.FLAG_UPDATE_CURRENT or if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0,
+                )
+                session.commit(pending.intentSender)
+            }
+            Toast.makeText(this, "APK готов. Подтвердите обновление в окне Android.", Toast.LENGTH_LONG).show()
+        } catch (error: Exception) {
+            AlertDialog.Builder(this)
+                .setTitle("Не удалось открыть установщик")
+                .setMessage(error.message ?: "Повторите попытку.")
+                .setPositiveButton("Закрыть", null)
+                .show()
+        }
     }
 
     private fun adjustTextZoom(change: Int) {
@@ -1074,6 +1328,14 @@ class MainActivity : Activity() {
             val result = if (resultCode == RESULT_OK) WebChromeClient.FileChooserParams.parseResult(resultCode, data) else null
             fileCallback?.onReceiveValue(result)
             fileCallback = null
+        } else if (requestCode == UPDATE_PERMISSION_REQUEST) {
+            val apk = pendingUpdateInstall
+            pendingUpdateInstall = null
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || packageManager.canRequestPackageInstalls()) {
+                apk?.let(::installUpdate)
+            } else {
+                Toast.makeText(this, "Разрешение не выдано. Обновление не установлено.", Toast.LENGTH_LONG).show()
+            }
         }
     }
 
@@ -1206,6 +1468,10 @@ class MainActivity : Activity() {
         private const val AUDIO_PERMISSION_PREFS = "web_media_permissions"
         private const val AUDIO_PERMISSION_REQUESTED = "record_audio_requested"
         private const val MAX_DOWNLOAD_BYTES = 32L * 1024L * 1024L
+        private const val MAX_UPDATE_APK_BYTES = 64L * 1024L * 1024L
+        private const val UPDATE_PERMISSION_REQUEST = 7004
+        private const val UPDATE_INSTALL_REQUEST = 7005
+        private const val GITHUB_LATEST_RELEASE = "https://api.github.com/repos/dennt86/hamlog.online-app/releases/latest"
         private const val PAGE_LOAD_TIMEOUT_MS = 30_000L
         const val DISPLAY_PREFS = "display_preferences"
         private const val RESUME_URL_KEY = "resume_url_after_renderer_exit"
