@@ -1,0 +1,13 @@
+.gradle/
+.gradle-user-home/
+.kotlin/
+build/
+app/build/
+local.properties
+*.apk
+!HAMLOG-Online-1.7.48.apk
+/*.png
+/*.jpg
+/*.webp
+/*.xml
+/ops/
