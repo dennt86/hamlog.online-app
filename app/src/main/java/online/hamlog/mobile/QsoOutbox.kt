@@ -29,6 +29,20 @@ object QsoOutbox {
     private const val VALUE = "items_enc"
     private const val ALIAS = "hamlog-qso-outbox-aes"
     private const val MAX_ITEMS = 500
+    private val uploading = mutableSetOf<String>()
+
+    /** Process-wide guard so the form and the WSJT-X service never send the same record twice. */
+    @Synchronized
+    fun beginUpload(id: String): Boolean = uploading.add(id)
+
+    @Synchronized
+    fun endUpload(id: String) { uploading.remove(id) }
+
+    @Synchronized
+    fun isUploading(id: String): Boolean = id in uploading
+
+    @Synchronized
+    fun contains(context: Context, id: String): Boolean = list(context).any { it.id == id }
 
     @Synchronized
     private fun key(): SecretKey {

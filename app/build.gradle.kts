@@ -47,6 +47,10 @@ android {
         }
     }
     buildTypes {
+        getByName("debug") {
+            // Installs next to the signed release instead of replacing it and its local data.
+            applicationIdSuffix = ".debug"
+        }
         getByName("release") {
             // The developer's private key is deliberately kept outside the synced project.
             // Clean checkouts retain the debug fallback for reproducible local builds.

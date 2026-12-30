@@ -14,6 +14,7 @@ import android.os.Build
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
+import android.text.method.DigitsKeyListener
 import android.util.TypedValue
 import android.widget.AdapterView
 import android.view.Gravity
@@ -62,7 +63,6 @@ class QsoEntryActivity : Activity() {
     private lateinit var zoomInButton: TextView
     private var textZoomPercent = 100
     private val baseTextSizes = linkedMapOf<TextView, Float>()
-    private val uploadingOutboxIds = mutableSetOf<String>()
     private val darkMode get() = getSharedPreferences(MainActivity.DISPLAY_PREFS, MODE_PRIVATE)
         .getBoolean(MainActivity.DARK_THEME_KEY, false)
     private val screenColor get() = if (darkMode) Color.rgb(12, 20, 26) else BACKGROUND
@@ -138,19 +138,7 @@ class QsoEntryActivity : Activity() {
         val savedQso = getSharedPreferences(MANUAL_QSO_PREFS, MODE_PRIVATE)
         val availableModes = listOf("FT8", "FT4", "SSB", "USB", "LSB", "CW", "FM", "AM", "RTTY", "PSK31", "JS8", "MSK144", "FST4")
         mode = Spinner(this).apply {
-            adapter = object : ArrayAdapter<String>(this@QsoEntryActivity, android.R.layout.simple_spinner_item, availableModes) {
-                private fun modeText(position: Int, dropdown: Boolean) = TextView(this@QsoEntryActivity).apply {
-                    text = getItem(position).orEmpty()
-                    textSize = 16f
-                    setTextColor(bodyTextColor)
-                    gravity = Gravity.CENTER_VERTICAL
-                    setPadding(dp(14), dp(10), dp(14), dp(10))
-                    minimumHeight = dp(48)
-                    if (dropdown && darkMode) setBackgroundColor(surfaceColor)
-                }
-                override fun getView(position: Int, convertView: View?, parent: ViewGroup) = modeText(position, false)
-                override fun getDropDownView(position: Int, convertView: View?, parent: ViewGroup) = modeText(position, true)
-            }
+            adapter = choiceAdapter(availableModes)
             backgroundTintList = ColorStateList.valueOf(if (darkMode) mutedTextColor else borderColor)
             contentDescription = "Режим работы"
             setSelection(availableModes.indexOf(savedQso.getString(KEY_DRAFT_MODE, savedQso.getString(KEY_MODE, "FT8"))).coerceAtLeast(0))
@@ -158,6 +146,9 @@ class QsoEntryActivity : Activity() {
         radioCard.addView(label("Режим"))
         radioCard.addView(mode, fullWidth())
         frequency = field("Частота, МГц * (например, 14,074)", InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL)
+        // The numeric keyboard alone rejects one of the two decimal separators, depending on the locale.
+        frequency.keyListener = DigitsKeyListener.getInstance("0123456789.,")
+        frequency.setRawInputType(InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL)
         frequency.setText(draftValue(KEY_DRAFT_FREQUENCY, savedQso.getString(KEY_FREQUENCY, "")))
         radioCard.addView(frequency, fullWidth().apply { topMargin = dp(8) })
         val reportRow = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -193,9 +184,8 @@ class QsoEntryActivity : Activity() {
         stationCard.addView(stationCallLabel)
         stationCallSelector = Spinner(this).apply {
             val options = stationCallOptions().ifEmpty { listOf("Сначала войдите в HAMLOG") }
-            adapter = ArrayAdapter(this@QsoEntryActivity, android.R.layout.simple_spinner_item, options).also {
-                it.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
-            }
+            adapter = choiceAdapter(options)
+            backgroundTintList = ColorStateList.valueOf(if (darkMode) mutedTextColor else borderColor)
             minimumHeight = dp(52)
             val savedChoice = draftValue(KEY_DRAFT_STATION_CALL, savedCall)
             val selectedIndex = options.indexOf(savedChoice).takeIf { it >= 0 } ?: options.indexOf(savedCall).coerceAtLeast(0)
@@ -232,7 +222,7 @@ class QsoEntryActivity : Activity() {
         setContentView(outer)
         if (Build.VERSION.SDK_INT >= 35) {
             outer.setOnApplyWindowInsetsListener { view, insets ->
-                val safe = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+                val safe = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())
                 view.setPadding(safe.left, safe.top, safe.right, safe.bottom)
                 insets
             }
@@ -257,8 +247,20 @@ class QsoEntryActivity : Activity() {
         listOf(callsign, frequency, grid, reportSent, reportReceived, comments).forEach {
             it.addTextChangedListener(watcher)
         }
+        var previousMode = mode.selectedItem?.toString()
         mode.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) = saveDraft()
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                val selected = mode.selectedItem?.toString().orEmpty()
+                if (selected != previousMode) {
+                    previousMode = selected
+                    listOf(reportSent, reportReceived).forEach { field ->
+                        val current = field.text.toString()
+                        val report = SignalReports.forMode(selected, current)
+                        if (report != current) field.setText(report)
+                    }
+                }
+                saveDraft()
+            }
             override fun onNothingSelected(parent: AdapterView<*>?) = Unit
         }
         stationCallSelector.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
@@ -327,8 +329,11 @@ class QsoEntryActivity : Activity() {
     private fun chooseTime(isStart: Boolean) {
         val initial = if (isStart) startTime else endTime
         TimePickerDialog(this, { _, hour, minute ->
-            if (isStart) startTime = LocalTime.of(hour, minute)
-            else endTime = LocalTime.of(hour, minute)
+            if (isStart) {
+                val newStart = LocalTime.of(hour, minute)
+                endTime = QsoTimes.endAfterStartChange(startTime, newStart, endTime)
+                startTime = newStart
+            } else endTime = LocalTime.of(hour, minute)
             saveDraft()
             updateTimeLabels()
         }, initial.hour, initial.minute, true).show()
@@ -337,7 +342,8 @@ class QsoEntryActivity : Activity() {
     private fun updateTimeLabels() {
         dateButton.text = "Дата: ${qsoDate.format(DateTimeFormatter.ofPattern("dd.MM.yyyy", Locale("ru")))}"
         startButton.text = "Начало ${startTime.format(DateTimeFormatter.ofPattern("HH:mm"))}"
-        endButton.text = "Окончание ${endTime.format(DateTimeFormatter.ofPattern("HH:mm"))}"
+        endButton.text = "Окончание ${endTime.format(DateTimeFormatter.ofPattern("HH:mm"))}" +
+            if (endTime.isBefore(startTime)) " (следующий день)" else ""
     }
 
     private fun refreshAuthorization() {
@@ -346,6 +352,7 @@ class QsoEntryActivity : Activity() {
         if (::stationCallLabel.isInitialized) {
             stationCallHelp.visibility = if (savedCall.isBlank()) View.VISIBLE else View.GONE
         }
+        status.setTextColor(mutedTextColor)
         authButton.visibility = if (keyPresent && savedCall.isNotBlank()) View.GONE else View.VISIBLE
         status.text = when {
             keyPresent && savedCall.isNotBlank() -> "Ключ HAMLOG подтверждён. Данные станции взяты из аккаунта; запуск приёмника WSJT-X не нужен."
@@ -363,37 +370,43 @@ class QsoEntryActivity : Activity() {
             authButton.visibility = View.VISIBLE
             return
         }
+        if (!QsoOutbox.beginUpload(FORM_UPLOAD_ID)) {
+            status.text = "Предыдущая отправка ещё не завершена. Подождите ответа HAMLOG."
+            status.setTextColor(ERROR)
+            return
+        }
         submitButton.isEnabled = false
         submitButton.text = "Отправляю…"
         status.text = "Отправка QSO ${qso.call}…"
         status.setTextColor(mutedTextColor)
         executor.execute {
             val result = runCatching { HamlogAgentApi.reportAdif(key, qso.toAdif()) }
+            // Clear the draft here, not in the UI callback: the form may already be closed,
+            // and a surviving draft of an accepted QSO invites a duplicate.
+            if (result.isSuccess) clearSentDraft()
+            QsoOutbox.endUpload(FORM_UPLOAD_ID)
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 submitButton.isEnabled = true
                 submitButton.text = "Записать QSO в HAMLOG"
                 if (result.isSuccess) {
-                    getSharedPreferences(MANUAL_QSO_PREFS, MODE_PRIVATE).edit()
-                        .putString(KEY_MODE, mode.selectedItem?.toString() ?: "FT8")
-                        .putString(KEY_FREQUENCY, frequency.text.toString().trim())
-                        .putString(KEY_RST_SENT, reportSent.text.toString().trim())
-                        .putString(KEY_RST_RECEIVED, reportReceived.text.toString().trim())
-                        .apply()
+                    resetQsoForm()
                     status.text = "QSO ${qso.call} передано в HAMLOG."
                     status.setTextColor(SUCCESS)
-                    callsign.text.clear(); grid.text.clear(); comments.text.clear()
-                    val now = LocalDateTime.now().withSecond(0).withNano(0)
-                    qsoDate = now.toLocalDate(); startTime = now.toLocalTime(); endTime = startTime
-                    saveDraft()
-                    updateTimeLabels()
                 } else {
                     saveDraft()
-                    status.text = "QSO не подтверждено: ${result.exceptionOrNull()?.message ?: "ошибка сети"}. Черновик сохранён на телефоне. После восстановления интернета проверьте журнал и отправьте снова, если записи там нет."
+                    val rejection = result.exceptionOrNull() as? HamlogRejectedException
+                    status.text = if (rejection != null) "HAMLOG отклонил QSO: ${rejection.message}. Исправьте данные и отправьте снова."
+                        else "QSO не подтверждено: ${result.exceptionOrNull()?.message ?: "ошибка сети"}. Черновик сохранён на телефоне. После восстановления интернета проверьте журнал и отправьте снова, если записи там нет."
                     status.setTextColor(ERROR)
                 }
             }
         }
+    }
+
+    private fun clearSentDraft() {
+        getSharedPreferences(MANUAL_QSO_PREFS, MODE_PRIVATE).edit()
+            .remove(KEY_DRAFT_CALL).remove(KEY_DRAFT_GRID).remove(KEY_DRAFT_COMMENTS).apply()
     }
 
     private fun buildQsoFromForm(): AgentQso? {
@@ -406,6 +419,13 @@ class QsoEntryActivity : Activity() {
             authButton.visibility = View.VISIBLE
             return null
         }
+        val finishedAt = QsoTimes.endDateTime(qsoDate, startTime, endTime)
+        if (QsoTimes.isInFuture(finishedAt, LocalDateTime.now())) {
+            status.text = "Время связи ещё не наступило. Проверьте дату, начало и окончание."
+            status.setTextColor(ERROR)
+            Toast.makeText(this, status.text, Toast.LENGTH_LONG).show()
+            return null
+        }
         return try {
             ManualQsoInput(
                 call = callValue,
@@ -415,7 +435,7 @@ class QsoEntryActivity : Activity() {
                 rstSent = reportSent.text.toString(),
                 rstRcvd = reportReceived.text.toString(),
                 dateTimeOn = LocalDateTime.of(qsoDate, startTime),
-                dateTimeOff = LocalDateTime.of(if (endTime.isBefore(startTime)) qsoDate.plusDays(1) else qsoDate, endTime),
+                dateTimeOff = finishedAt,
                 myCall = myCallValue,
                 myGrid = stationLocator(),
                 comments = comments.text.toString(),
@@ -469,6 +489,11 @@ class QsoEntryActivity : Activity() {
             queueContainer.addView(label("Пока нет QSO, ожидающих отправки."))
             return
         }
+        if (items.size > 1) {
+            queueContainer.addView(actionButton("Отправить все (${items.size})") { confirmOutboxUpload(items) }.apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f * textZoomPercent / 100f)
+            }, fullWidth().apply { bottomMargin = dp(8) })
+        }
         items.forEach { item ->
             val row = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(10), dp(8), dp(10), dp(8)); background = fieldOutline() }
             val added = runCatching { java.time.Instant.parse(item.createdAt).atZone(java.time.ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm")) }.getOrDefault("")
@@ -477,8 +502,8 @@ class QsoEntryActivity : Activity() {
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f * textZoomPercent / 100f); setTextColor(bodyTextColor); setPadding(0, 0, 0, dp(6))
             })
             val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            val send = actionButton("Отправить") { confirmOutboxUpload(item) }.apply { setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f * textZoomPercent / 100f) }
-                .apply { isEnabled = item.id !in uploadingOutboxIds }
+            val send = actionButton("Отправить") { confirmOutboxUpload(listOf(item)) }.apply { setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f * textZoomPercent / 100f) }
+                .apply { isEnabled = !QsoOutbox.isUploading(item.id) }
             val remove = actionButton("Удалить") { confirmOutboxRemoval(item) }.apply {
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f * textZoomPercent / 100f)
                 background = rounded(if (darkMode) 0xFF5A3030.toInt() else 0xFF9E3030.toInt(), 12)
@@ -490,7 +515,7 @@ class QsoEntryActivity : Activity() {
         }
     }
 
-    private fun confirmOutboxUpload(item: QueuedQso) {
+    private fun confirmOutboxUpload(items: List<QueuedQso>) {
         val key = AgentKeyStore.read(this)
         if (key.isNullOrBlank()) {
             status.text = "Чтобы отправить очередь, сначала подключите ключ HAMLOG. Сохранённые записи останутся на телефоне."
@@ -498,26 +523,17 @@ class QsoEntryActivity : Activity() {
             return
         }
         AlertDialog.Builder(this)
-            .setTitle("Отправить QSO ${item.call}?")
+            .setTitle(if (items.size == 1) "Отправить QSO ${items.first().call}?" else "Отправить все QSO (${items.size})?")
             .setMessage("Если связь оборвётся во время отправки, HAMLOG мог уже принять запись. При ошибке проверьте журнал сайта, прежде чем повторять отправку.")
             .setNegativeButton("Отмена", null)
             .setPositiveButton("Отправить") { _, _ ->
-                if (!uploadingOutboxIds.add(item.id)) return@setPositiveButton
-                refreshOutbox()
-                status.text = "Отправляю ${item.call}…"; status.setTextColor(mutedTextColor)
+                status.text = if (items.size == 1) "Отправляю ${items.first().call}…" else "Отправляю QSO: ${items.size}…"
+                status.setTextColor(mutedTextColor)
                 executor.execute {
-                    val result = runCatching { HamlogAgentApi.reportAdif(key, item.adif) }
+                    val summary = uploadQueued(key, items)
                     runOnUiThread {
                         if (isFinishing || isDestroyed) return@runOnUiThread
-                        if (result.isSuccess) {
-                            val removed = runCatching { QsoOutbox.remove(this, item.id) }.isSuccess
-                            status.text = if (removed) "QSO ${item.call} принято HAMLOG." else "HAMLOG подтвердил QSO, но очередь не обновилась. Не отправляйте эту запись снова; проверьте журнал и очередь."
-                            status.setTextColor(if (removed) SUCCESS else ERROR)
-                        } else {
-                            status.text = "Ответ HAMLOG не подтверждён. Проверьте журнал: QSO могло уже загрузиться. Запись оставлена в очереди."
-                            status.setTextColor(ERROR)
-                        }
-                        uploadingOutboxIds.remove(item.id)
+                        showUploadSummary(summary)
                         refreshOutbox()
                     }
                 }
@@ -571,6 +587,31 @@ class QsoEntryActivity : Activity() {
             else calls + ADD_STATION_CALL_OPTION
     }
 
+    /** Picks up a callsign that appeared after the form was opened, e.g. once the Agent key is connected. */
+    private fun refreshStationCalls() {
+        if (selectedStationCall().isNotBlank()) return
+        val options = stationCallOptions()
+        if (HamlogSessionProfile.validCallsign(options.first()) == null) return
+        stationCallSelector.adapter = choiceAdapter(options)
+        stationCallSelector.setSelection(options.indexOf(stationCallsign()).coerceAtLeast(0))
+    }
+
+    /** The platform spinner rows are dark-on-light only and become unreadable in the dark theme. */
+    private fun choiceAdapter(options: List<String>) =
+        object : ArrayAdapter<String>(this, android.R.layout.simple_spinner_item, options) {
+            private fun row(position: Int, dropdown: Boolean) = TextView(this@QsoEntryActivity).apply {
+                text = getItem(position).orEmpty()
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f * textZoomPercent / 100f)
+                setTextColor(bodyTextColor)
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(14), dp(10), dp(14), dp(10))
+                minimumHeight = dp(48)
+                if (dropdown && darkMode) setBackgroundColor(surfaceColor)
+            }
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup) = row(position, false)
+            override fun getDropDownView(position: Int, convertView: View?, parent: ViewGroup) = row(position, true)
+        }
+
     private fun showAddStationCallDialog() {
         val input = EditText(this).apply {
             hint = "Позывной станции, например R8CWR"
@@ -599,9 +640,7 @@ class QsoEntryActivity : Activity() {
                 }.getOrDefault(emptyList())
                 preferences.edit().putString(CUSTOM_STATION_CALLS, org.json.JSONArray((existing + call).distinct()).toString()).apply()
                 val options = stationCallOptions()
-                stationCallSelector.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, options).also {
-                    it.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
-                }
+                stationCallSelector.adapter = choiceAdapter(options)
                 stationCallSelector.setSelection(options.indexOf(call).coerceAtLeast(0))
                 saveDraft()
                 refreshAuthorization()
@@ -680,6 +719,8 @@ class QsoEntryActivity : Activity() {
 
     private fun applyTextZoom() {
         val factor = textZoomPercent / 100f
+        // Spinner rows are created by their adapter, which already applies the zoom.
+        listOf(mode, stationCallSelector).forEach { (it.adapter as? ArrayAdapter<*>)?.notifyDataSetChanged() }
         baseTextSizes.forEach { (view, sizePx) -> view.setTextSize(TypedValue.COMPLEX_UNIT_PX, sizePx * factor) }
     }
 
@@ -691,6 +732,42 @@ class QsoEntryActivity : Activity() {
         zoomInButton.isEnabled = textZoomPercent < MainActivity.MAX_TEXT_ZOOM
     }
 
+    private data class UploadSummary(val accepted: Int, val rejected: List<String>, val unremoved: List<String>, val networkError: String?)
+
+    /** Runs off the UI thread. Accepted records leave the queue at once, even if the form is closed meanwhile. */
+    private fun uploadQueued(key: String, items: List<QueuedQso>): UploadSummary {
+        var accepted = 0
+        val rejected = mutableListOf<String>()
+        val unremoved = mutableListOf<String>()
+        for (item in items) {
+            if (!QsoOutbox.beginUpload(item.id)) continue
+            try {
+                if (!QsoOutbox.contains(this, item.id)) continue
+                HamlogAgentApi.reportAdif(key, item.adif)
+                accepted++
+                if (runCatching { QsoOutbox.remove(this, item.id) }.isFailure) unremoved += item.call
+            } catch (e: HamlogRejectedException) {
+                rejected += "${item.call} (${e.message})"
+            } catch (e: Exception) {
+                // The outcome is unknown and the rest would most likely fail too: stop here.
+                return UploadSummary(accepted, rejected, unremoved, "${item.call}: ${e.message ?: "ошибка сети"}")
+            } finally {
+                QsoOutbox.endUpload(item.id)
+            }
+        }
+        return UploadSummary(accepted, rejected, unremoved, null)
+    }
+
+    private fun showUploadSummary(summary: UploadSummary) {
+        val parts = mutableListOf<String>()
+        if (summary.accepted > 0) parts += "Принято HAMLOG: ${summary.accepted}."
+        if (summary.rejected.isNotEmpty()) parts += "Отклонено, оставлено в очереди: ${summary.rejected.joinToString(", ")}."
+        if (summary.unremoved.isNotEmpty()) parts += "Принято, но не удалено из очереди: ${summary.unremoved.joinToString(", ")}. Не отправляйте повторно."
+        if (summary.networkError != null) parts += "Нет подтверждения — ${summary.networkError}. Проверьте журнал: это QSO могло уже загрузиться. Неотправленные записи остались в очереди."
+        status.text = parts.joinToString(" ").ifBlank { "Эти записи уже отправлены или отправляются." }
+        status.setTextColor(if (summary.rejected.isEmpty() && summary.unremoved.isEmpty() && summary.networkError == null) SUCCESS else ERROR)
+    }
+
     private fun fullWidth(height: Int = -2) = LinearLayout.LayoutParams(-1, height)
     private fun rounded(color: Int, radius: Int) = GradientDrawable().apply { setColor(color); cornerRadius = dp(radius).toFloat() }
     private fun fieldOutline(strokeColor: Int = borderColor) = GradientDrawable().apply {
@@ -698,10 +775,11 @@ class QsoEntryActivity : Activity() {
     }
     private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
 
-    override fun onResume() { super.onResume(); if (::authButton.isInitialized) refreshAuthorization(); refreshOutbox() }
-    override fun onDestroy() { executor.shutdownNow(); super.onDestroy() }
+    override fun onResume() { super.onResume(); refreshStationCalls(); refreshAuthorization(); refreshOutbox() }
+    override fun onDestroy() { executor.shutdown(); super.onDestroy() }
 
     companion object {
+        private const val FORM_UPLOAD_ID = "manual-form"
         private const val MANUAL_QSO_PREFS = "manual_qso_preferences"
         private const val KEY_MODE = "last_mode"
         private const val KEY_FREQUENCY = "last_frequency_mhz"

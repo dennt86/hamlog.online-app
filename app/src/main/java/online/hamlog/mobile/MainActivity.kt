@@ -52,6 +52,7 @@ import org.json.JSONObject
 import org.json.JSONArray
 import org.json.JSONTokener
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.KeyStore
@@ -78,6 +79,8 @@ class MainActivity : Activity() {
     private var progressTimeout: Runnable? = null
     private var progressPageToken: String? = null
     private var progressTimedOut = false
+    private var failedUrl: String? = null
+    private var errorPageLoading = false
     private var pageLoadInProgress = false
     private var fileCallback: android.webkit.ValueCallback<Array<Uri>>? = null
     private var geoCallback: GeolocationPermissions.Callback? = null
@@ -91,6 +94,7 @@ class MainActivity : Activity() {
     private var audioPermissionRequestInFlight = false
     private val agentKeyExecutor = Executors.newSingleThreadExecutor()
     private val downloadExecutor = Executors.newSingleThreadExecutor()
+    private val updateExecutor = Executors.newSingleThreadExecutor()
     private val systemBackCallback = OnBackInvokedCallback { handleBackPressed() }
 
     private data class Tab(
@@ -186,7 +190,7 @@ class MainActivity : Activity() {
                 Toast.makeText(this@MainActivity, "Обновляю «$pageLabel». Данные не изменяются.", Toast.LENGTH_SHORT).show()
                 setPageLoadInProgress(true)
                 startProgressTimeout(web.url.orEmpty())
-                web.reload()
+                if (failedUrl != null) retryFailedPage() else web.reload()
             }
         }
         bar.addView(brand)
@@ -252,7 +256,7 @@ class MainActivity : Activity() {
                                             .putBoolean(DARK_THEME_KEY, enabled).apply()
                                         applyNativeTheme(enabled)
                                     }
-                                    "retry" -> web.loadUrl(activeUrl)
+                                    "retry" -> retryFailedPage()
                                     "home" -> this@MainActivity.openHome()
                                 }
                             }
@@ -385,6 +389,8 @@ class MainActivity : Activity() {
                 }
 
                 override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                    if (errorPageLoading) return
+                    failedUrl = null
                     activeUrl = url
                     view.visibility = View.INVISIBLE
                     setPageLoadInProgress(true)
@@ -393,12 +399,21 @@ class MainActivity : Activity() {
                 }
 
                 override fun onPageCommitVisible(view: WebView, url: String) {
+                    if (errorPageLoading) return
                     injectMobileEnhancements(view, url)
                 }
 
                 override fun onPageFinished(view: WebView, url: String) {
-                    if (url != view.url) return
+                    if (errorPageLoading) {
+                        // The failed request itself also "finishes" just before the error page does.
+                        if (view.title == ERROR_PAGE_TITLE || url != failedUrl) errorPageLoading = false
+                        view.visibility = View.VISIBLE
+                        return
+                    }
+                    if (url != view.url && view.progress < 100) return
                     injectMobileEnhancements(view, url)
+                    // Never leave a finished page hidden: external sites get no layout script to reveal them.
+                    view.visibility = View.VISIBLE
                     cancelProgressTimeout()
                     setPageLoadInProgress(false)
                     view.clearFocus()
@@ -419,12 +434,14 @@ class MainActivity : Activity() {
                 ) {
                     if (request.isForMainFrame) {
                         Log.w("HamlogWeb", "Page request failed (${error.errorCode}) at ${request.url.host}: ${error.description}")
-                        cancelProgressTimeout()
-                        setPageLoadInProgress(false)
-                        this@MainActivity.progress.visibility = View.GONE
-                        view.visibility = View.VISIBLE
-                        showNetworkError(view)
+                        showNetworkError(view, request.url.toString())
                     }
+                }
+
+                override fun onReceivedSslError(view: WebView, handler: android.webkit.SslErrorHandler, error: android.net.http.SslError) {
+                    handler.cancel()
+                    Log.w("HamlogWeb", "TLS certificate rejected at ${Uri.parse(error.url).host}")
+                    if (error.url == activeUrl) showNetworkError(view, error.url)
                 }
 
                 @android.annotation.SuppressLint("NewApi")
@@ -475,9 +492,14 @@ class MainActivity : Activity() {
             root.setOnApplyWindowInsetsListener { view, insets ->
                 val safe = insets.getInsets(WindowInsets.Type.statusBars() or WindowInsets.Type.displayCutout())
                 val bottom = insets.getInsets(WindowInsets.Type.navigationBars()).bottom
-                view.setPadding(safe.left, safe.top, safe.right, 0)
+                // Edge-to-edge windows are no longer resized by adjustResize, so the keyboard is our job too.
+                val keyboard = insets.getInsets(WindowInsets.Type.ime()).bottom
+                val keyboardVisible = insets.isVisible(WindowInsets.Type.ime()) && keyboard > 0
+                view.setPadding(safe.left, safe.top, safe.right, if (keyboardVisible) keyboard else 0)
+                navFrame.visibility = if (keyboardVisible) View.GONE else View.VISIBLE
                 navFrame.setPadding(0, 0, 0, bottom)
-                insets
+                // Consumed: newer WebView versions would otherwise subtract the keyboard a second time.
+                WindowInsets.CONSUMED
             }
         }
         setContentView(root)
@@ -497,7 +519,8 @@ class MainActivity : Activity() {
         applyNativeTheme(getSharedPreferences(DISPLAY_PREFS, MODE_PRIVATE).getBoolean(DARK_THEME_KEY, false))
         val restored = if (!recoveryUrl.isNullOrBlank()) null else savedInstanceState?.let { web.restoreState(it) }
         if (restored == null) web.loadUrl(activeUrl)
-        handleAgentIntent(intent)
+        // A recreated activity keeps its old intent; the key link in it has been handled already.
+        if (savedInstanceState == null) handleAgentIntent(intent)
     }
 
     private fun openTab(index: Int) {
@@ -521,7 +544,7 @@ class MainActivity : Activity() {
             Toast.makeText(this, "Скачивание разрешено только с HAMLOG.online", Toast.LENGTH_LONG).show()
             return
         }
-        val filename = guessDownloadFilename(uri, contentDisposition, mimeType)
+        val filename = DownloadNames.choose(contentDisposition, uri.lastPathSegment)
         val cookie = CookieManager.getInstance().getCookie(url)
         downloadExecutor.execute {
             var destination: Uri? = null
@@ -587,14 +610,19 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun guessDownloadFilename(uri: Uri, contentDisposition: String?, mimeType: String?): String {
-        val fromHeader = contentDisposition?.substringAfter("filename=", "")?.trim()?.trim('"', '\'')
-        val raw = fromHeader?.takeIf { it.isNotBlank() } ?: uri.lastPathSegment?.substringAfterLast('/') ?: "hamlog-download"
-        val cleaned = raw.replace('/', '_').replace('\\', '_').filterNot { it.isISOControl() || it == ':' }.take(128)
-        return cleaned.ifBlank { if (mimeType == "application/octet-stream") "hamlog-download.bin" else "hamlog-download" }
+    private fun retryFailedPage() {
+        errorPageLoading = false
+        web.loadUrl(failedUrl ?: activeUrl)
     }
 
-    private fun showNetworkError(view: WebView) {
+    private fun showNetworkError(view: WebView, url: String) {
+        cancelProgressTimeout()
+        setPageLoadInProgress(false)
+        progress.visibility = View.GONE
+        view.visibility = View.VISIBLE
+        failedUrl = url
+        activeUrl = url
+        errorPageLoading = true
         val dark = getSharedPreferences(DISPLAY_PREFS, MODE_PRIVATE).getBoolean(DARK_THEME_KEY, false)
         val background = if (dark) "#101b22" else "#f4f8fa"
         val foreground = if (dark) "#edf4f7" else "#091727"
@@ -602,7 +630,7 @@ class MainActivity : Activity() {
         val button = if (dark) "#67c8bc" else "#1675a8"
         val html = """
             <!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1">
-            <meta charset="utf-8"><style>
+            <meta charset="utf-8"><title>$ERROR_PAGE_TITLE</title><style>
             *{box-sizing:border-box}body{margin:0;background:$background;color:$foreground;font:16px sans-serif}
             main{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:28px}
             section{max-width:420px;text-align:center} .icon{font-size:44px;margin-bottom:18px}
@@ -615,7 +643,10 @@ class MainActivity : Activity() {
             <button style="margin-left:8px" onclick="HamlogNativeTheme.postMessage('home')">На главную</button>
             </section></main></body></html>
         """.trimIndent()
-        view.loadDataWithBaseURL("https://hamlog.online/", html, "text/html", "UTF-8", null)
+        // The buttons work only while the page counts as HAMLOG: without a history URL
+        // WebView reports "about:blank" and the native bridge rejects their messages.
+        val pageUrl = url.takeIf { isTrustedHamlog(Uri.parse(it)) } ?: "https://hamlog.online/"
+        view.loadDataWithBaseURL(pageUrl, html, "text/html", "UTF-8", pageUrl)
     }
 
     private fun refreshTabs() {
@@ -919,6 +950,8 @@ class MainActivity : Activity() {
                 progressTimedOut = true
                 progress.visibility = View.GONE
                 setPageLoadInProgress(false)
+                // The text is already on screen: let slow images and scripts finish on a weak network.
+                if (web.visibility == View.VISIBLE) return@Runnable
                 web.stopLoading()
                 web.visibility = View.VISIBLE
                 Toast.makeText(this, "Страница HAMLOG загружается дольше обычного. Можно повторить загрузку кнопкой ↻ или открыть главную.", Toast.LENGTH_LONG).show()
@@ -1004,13 +1037,16 @@ class MainActivity : Activity() {
         val dialog = AlertDialog.Builder(this)
             .setTitle("Проверка обновлений")
             .setMessage("Проверяю официальный GitHub-релиз HAMLOG Online…")
-            .setNegativeButton("Отмена", null)
+            .setNegativeButton("Отмена") { shown, _ -> shown.cancel() }
             .create()
+        val cancelled = AtomicBoolean(false)
+        dialog.setOnCancelListener { cancelled.set(true) }
         dialog.show()
-        downloadExecutor.execute {
+        updateExecutor.execute {
+            if (cancelled.get()) return@execute
             val result = runCatching { fetchLatestUpdate() }
             mainHandler.post {
-                if (isFinishing || isDestroyed) return@post
+                if (isFinishing || isDestroyed || cancelled.get()) return@post
                 dialog.dismiss()
                 result.fold(
                     onSuccess = { update ->
@@ -1094,13 +1130,17 @@ class MainActivity : Activity() {
         val progress = AlertDialog.Builder(this)
             .setTitle("Загрузка обновления")
             .setMessage("Загружаю ${update.version} с GitHub…")
-            .setNegativeButton("Отмена", null)
+            .setNegativeButton("Отмена") { shown, _ -> shown.cancel() }
             .create()
+        // A stray tap outside must not abort the download; the button and Back still do.
+        progress.setCanceledOnTouchOutside(false)
+        val cancelled = AtomicBoolean(false)
+        progress.setOnCancelListener { cancelled.set(true) }
         progress.show()
-        downloadExecutor.execute {
-            val result = runCatching { downloadAndVerifyUpdate(update) }
+        updateExecutor.execute {
+            val result = runCatching { downloadAndVerifyUpdate(update, cancelled) }
             mainHandler.post {
-                if (isFinishing || isDestroyed) return@post
+                if (isFinishing || isDestroyed || cancelled.get()) return@post
                 progress.dismiss()
                 result.fold(
                     onSuccess = { installUpdate(it) },
@@ -1116,8 +1156,10 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun downloadAndVerifyUpdate(update: AppUpdate): File {
+    private fun downloadAndVerifyUpdate(update: AppUpdate, cancelled: AtomicBoolean): File {
         val directory = File(filesDir, "updates").apply { if (!exists() && !mkdirs()) throw IOException("Не удалось подготовить каталог обновления.") }
+        // Earlier updates are never needed again and would keep taking up storage.
+        directory.listFiles()?.forEach { it.delete() }
         val apk = File(directory, "hamlog-${update.version}.apk")
         val connection = (URL(update.apkUrl).openConnection() as HttpURLConnection).apply {
             connectTimeout = 15_000
@@ -1139,6 +1181,7 @@ class MainActivity : Activity() {
                 FileOutputStream(apk).use { output ->
                     val buffer = ByteArray(16 * 1024)
                     while (true) {
+                        if (cancelled.get()) throw IOException("Загрузка отменена.")
                         val count = input.read(buffer)
                         if (count < 0) break
                         total += count
@@ -1155,11 +1198,10 @@ class MainActivity : Activity() {
             apk.delete()
             throw IOException("Контрольная сумма APK не совпала; установка отменена.")
         }
-        val signingFlags = if (Build.VERSION.SDK_INT >= 28) {
-            PackageManager.GET_SIGNING_CERTIFICATES
-        } else {
-            @Suppress("DEPRECATION") PackageManager.GET_SIGNATURES
-        }
+        // Android 9–10 read the certificates of an APK file only when GET_SIGNATURES is requested too.
+        @Suppress("DEPRECATION")
+        val signingFlags = PackageManager.GET_SIGNATURES or
+            if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES else 0
         val archive = packageManager.getPackageArchiveInfo(apk.absolutePath, signingFlags)
             ?: run { apk.delete(); throw IOException("Загруженный файл не является Android-приложением.") }
         if (archive.packageName != packageName) {
@@ -1224,6 +1266,8 @@ class MainActivity : Activity() {
                 )
                 session.commit(pending.intentSender)
             }
+            // The installer session holds its own copy.
+            apk.delete()
             Toast.makeText(this, "APK готов. Подтвердите обновление в окне Android.", Toast.LENGTH_LONG).show()
         } catch (error: Exception) {
             AlertDialog.Builder(this)
@@ -1418,7 +1462,10 @@ class MainActivity : Activity() {
     }
 
     private fun injectMobileEnhancements(view: WebView, url: String) {
-        if (!isTrustedHamlog(Uri.parse(url))) return
+        if (!isTrustedHamlog(Uri.parse(url))) {
+            view.visibility = View.VISIBLE
+            return
+        }
         view.evaluateJavascript(MOBILE_LAYOUT_SCRIPT) {
             if (!isFinishing && !isDestroyed && view === web && view.url == url) {
                 view.visibility = View.VISIBLE
@@ -1455,6 +1502,7 @@ class MainActivity : Activity() {
         if (::web.isInitialized) web.destroy()
         agentKeyExecutor.shutdownNow()
         downloadExecutor.shutdownNow()
+        updateExecutor.shutdownNow()
         super.onDestroy()
     }
 
@@ -1472,6 +1520,7 @@ class MainActivity : Activity() {
         private const val UPDATE_PERMISSION_REQUEST = 7004
         private const val UPDATE_INSTALL_REQUEST = 7005
         private const val GITHUB_LATEST_RELEASE = "https://api.github.com/repos/dennt86/hamlog.online-app/releases/latest"
+        private const val ERROR_PAGE_TITLE = "Страница недоступна"
         private const val PAGE_LOAD_TIMEOUT_MS = 30_000L
         const val DISPLAY_PREFS = "display_preferences"
         private const val RESUME_URL_KEY = "resume_url_after_renderer_exit"
@@ -1502,8 +1551,14 @@ class MainActivity : Activity() {
                 }
                 return value;
               };
+              // Any other list must look like real callsigns only: band and mode filters ("20M", "FT8") do not count.
+              var looksLikeStationCall = function(value) {
+                return /^(?:[A-Z0-9]+\/)?[A-Z0-9]{1,3}[0-9][A-Z0-9]*[A-Z](?:\/[A-Z0-9]+)?$/.test(value) && !/^[0-9]+(?:MM|CM|M)$/.test(value) &&
+                  !/^(?:JT[0-9]+[A-Z]?|FST4W?|Q65[A-E]?|[BQ]?PSK[0-9]+[A-Z]*)$/.test(value);
+              };
               var callField = document.querySelector('#usecall') || Array.from(document.querySelectorAll('select')).find(function(select) {
-                return Array.from(select.options || []).some(function(option) { return !!extractCall(option); });
+                var found = Array.from(select.options || []).map(extractCall).filter(Boolean);
+                return found.length > 0 && found.every(looksLikeStationCall);
               });
               var calls = Array.from(callField?.options || []).map(function(option) {
                 return extractCall(option);

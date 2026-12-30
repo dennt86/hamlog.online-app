@@ -139,29 +139,28 @@ object WsjtxPacketParser {
     private const val MILLIS_PER_DAY = 86_400_000L
 }
 
+/** HAMLOG answered and definitely refused the request, unlike a lost connection with an unknown outcome. */
+class HamlogRejectedException(message: String) : IllegalStateException(message)
+
 object HamlogAgentApi {
     private const val ENDPOINT = "https://hamlog.online/api/agent/"
 
     fun checkKey(apiKey: String): String {
         val response = post(JSONObject().put("KEYSTATUS", JSONObject().put("APIKEY", apiKey)))
-        if (response.optString("STATUS") != "OK") throw IllegalStateException(response.optString("ERROR", "Ключ HAMLOG отклонён"))
+        if (response.optString("STATUS") != "OK") throw HamlogRejectedException(response.optString("ERROR", "Ключ HAMLOG отклонён"))
         return HamlogSessionProfile.validCallsign(response.optString("CALLSIGN", ""))
             ?: throw IllegalStateException("HAMLOG вернул некорректный позывной для ключа")
-    }
-
-    fun reportQso(apiKey: String, qso: AgentQso) {
-        reportAdif(apiKey, qso.toAdif())
     }
 
     fun reportAdif(apiKey: String, adif: String) {
         require(adif.isNotBlank() && adif.length <= MAX_ADIF_CHARS)
         val response = post(JSONObject().put("ADIFADD", JSONObject().put("APIKEY", apiKey).put("ADIFDATA", adif)))
-        if (response.optString("STATUS") != "OK") throw IllegalStateException(response.optString("ERROR", "HAMLOG отклонил QSO"))
+        if (response.optString("STATUS") != "OK") throw HamlogRejectedException(response.optString("ERROR", "HAMLOG отклонил QSO"))
     }
 
     fun logout(apiKey: String) {
         val response = post(JSONObject().put("LOGOUT", JSONObject().put("APIKEY", apiKey)))
-        if (response.optString("STATUS") != "OK") throw IllegalStateException(response.optString("ERROR", "HAMLOG не завершил сессию"))
+        if (response.optString("STATUS") != "OK") throw HamlogRejectedException(response.optString("ERROR", "HAMLOG не завершил сессию"))
     }
 
     private fun post(payload: JSONObject): JSONObject {

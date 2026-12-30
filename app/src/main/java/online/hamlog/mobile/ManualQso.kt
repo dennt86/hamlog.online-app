@@ -1,6 +1,8 @@
 package online.hamlog.mobile
 
+import java.time.LocalDate
 import java.time.LocalDateTime
+import java.time.LocalTime
 import java.time.ZoneId
 import java.util.Locale
 import kotlin.math.roundToLong
@@ -64,6 +66,29 @@ data class ManualQsoInput(
     }
 }
 
+/** Time rules of the manual form, kept free of Android classes so they can be unit tested. */
+object QsoTimes {
+    /** Moving the start must not leave an earlier end behind: that would log an almost 24-hour QSO. */
+    fun endAfterStartChange(oldStart: LocalTime, newStart: LocalTime, end: LocalTime): LocalTime =
+        if (end == oldStart || end.isBefore(newStart)) newStart else end
+
+    /** An end earlier than the start means the contact crossed midnight. */
+    fun endDateTime(date: LocalDate, start: LocalTime, end: LocalTime): LocalDateTime =
+        LocalDateTime.of(if (end.isBefore(start)) date.plusDays(1) else date, end)
+
+    fun isInFuture(value: LocalDateTime, now: LocalDateTime): Boolean = value.isAfter(now.plusMinutes(5))
+}
+
+object SignalReports {
+    /** Swaps only the untouched standard reports; a report typed by the operator is never changed. */
+    fun forMode(mode: String, current: String): String = when {
+        current != "59" && current != "599" -> current
+        mode in setOf("CW", "RTTY", "PSK31") -> "599"
+        mode in setOf("SSB", "USB", "LSB", "FM", "AM") -> "59"
+        else -> current
+    }
+}
+
 object HamlogSessionProfile {
     const val PREFS = "manual_qso_preferences"
     const val STATION_CALLSIGN = "site_station_callsign"
@@ -72,6 +97,11 @@ object HamlogSessionProfile {
     const val STATION_LOCATOR = "site_station_locator"
     private val CALLSIGN_PATTERN = Regex("(?=.*[A-Z])(?=.*[0-9])[A-Z0-9/]{3,20}")
 
+    // Band and mode filters on HAMLOG pages look like callsigns ("20M", "FT8") but never are.
+    private val BAND_OR_MODE_PATTERN = Regex(
+        "[0-9]+(?:MM|CM|M)|FT[0-9]+|FST4W?|JT[0-9]+[A-Z]?|JS8|Q65[A-E]?|MSK144|FSK441|B?PSK[0-9]+|QPSK[0-9]+|MFSK[0-9]+|OLIVIA[0-9/]*"
+    )
+
     fun validCallsign(value: String): String? = value.trim().uppercase(Locale.ROOT)
-        .takeIf { CALLSIGN_PATTERN.matches(it) }
+        .takeIf { CALLSIGN_PATTERN.matches(it) && !BAND_OR_MODE_PATTERN.matches(it) }
 }

@@ -41,6 +41,8 @@ class AgentActivity : Activity() {
     private lateinit var authButton: Button
     private lateinit var startButton: Button
     private lateinit var log: TextView
+    private lateinit var outboxButton: Button
+    private var notificationsAsked = false
     private val executor = Executors.newSingleThreadExecutor()
     private val darkMode get() = getSharedPreferences(MainActivity.DISPLAY_PREFS, MODE_PRIVATE)
         .getBoolean(MainActivity.DARK_THEME_KEY, false)
@@ -234,12 +236,14 @@ class AgentActivity : Activity() {
         logCard.addView(sectionTitle("Последние связи и статус передачи"))
         log = TextView(this).apply { textSize = 14f; setTextColor(bodyTextColor); setPadding(0, dp(8), 0, 0) }
         logCard.addView(log)
+        outboxButton = textButton("") { startActivity(Intent(this, QsoEntryActivity::class.java)) }
+        logCard.addView(outboxButton, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
         root.addView(logCard)
 
         setContentView(scroll)
         if (Build.VERSION.SDK_INT >= 35) {
             scroll.setOnApplyWindowInsetsListener { view, insets ->
-                val safe = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+                val safe = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())
                 view.setPadding(safe.left, safe.top, safe.right, safe.bottom)
                 insets
             }
@@ -284,8 +288,11 @@ class AgentActivity : Activity() {
             startService(Intent(this, AgentService::class.java).setAction(AgentService.ACTION_STOP))
         } else {
             if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), NOTIFICATION_REQUEST)
-                return
+                if (!notificationsAsked) {
+                    notificationsAsked = true
+                    requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), NOTIFICATION_REQUEST)
+                    return
+                }
             }
             val portValue = port.text.toString().toIntOrNull()
             if (portValue == null || portValue !in 1024..65535) { port.error = "Введите порт 1024–65535"; return }
@@ -371,6 +378,9 @@ class AgentActivity : Activity() {
         startButton.alpha = if (startButton.isEnabled) 1f else 0.48f
         ip.text = "IP телефона в Wi‑Fi: ${wifiIp() ?: "не подключён к Wi‑Fi"}"
         updateServerAddress()
+        val waiting = runCatching { QsoOutbox.list(this).size }.getOrDefault(0)
+        outboxButton.visibility = if (waiting > 0) View.VISIBLE else View.GONE
+        outboxButton.text = "Не отправлено: $waiting · открыть очередь"
         val entries = runCatching { JSONArray(prefs.getString("log", "[]")) }.getOrDefault(JSONArray())
         log.text = if (entries.length() == 0) "После первого завершённого QSO здесь появится результат передачи." else (0 until entries.length()).joinToString("\n") { i ->
             val item = entries.getJSONObject(i)
@@ -414,8 +424,11 @@ class AgentActivity : Activity() {
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == NOTIFICATION_REQUEST) {
-            if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) toggleListener()
-            else Toast.makeText(this, "Разрешите уведомления, чтобы видеть, что приём QSO активен или остановлен", Toast.LENGTH_LONG).show()
+            // The receiver works without notifications, so a refusal must not block it.
+            if (grantResults.firstOrNull() != PackageManager.PERMISSION_GRANTED) {
+                Toast.makeText(this, "Уведомления выключены: состояние приёма будет видно только на этом экране", Toast.LENGTH_LONG).show()
+            }
+            if (!AgentService.active) toggleListener()
         }
     }
     override fun onDestroy() { runCatching { unregisterReceiver(updates) }; executor.shutdownNow(); super.onDestroy() }
