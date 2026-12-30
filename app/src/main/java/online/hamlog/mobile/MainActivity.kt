@@ -13,6 +13,9 @@ import android.content.pm.PackageInstaller
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.os.Bundle
 import android.os.Build
 import android.os.Handler
@@ -74,7 +77,24 @@ class MainActivity : Activity() {
     private lateinit var navFrame: FrameLayout
     private lateinit var navDivider: View
     private var activeUrl = "https://hamlog.online/account/"
+    private var errorRetryUrl: String? = null
+    private var showingNetworkError = false
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val audioManager by lazy { getSystemService(AudioManager::class.java) }
+    private var audioDeviceCallbackRegistered = false
+    private var digiAudioRouteActive = false
+    private var digiAudioRouteKey = ""
+    private var previousAudioMode: Int? = null
+    private var previousSpeakerphoneOn = false
+    private var previousCommunicationDeviceId: Int? = null
+    private val audioDeviceCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
+            mainHandler.post { updateDigiAudioRouting() }
+        }
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+            mainHandler.post { updateDigiAudioRouting() }
+        }
+    }
     private var progressTimeout: Runnable? = null
     private var progressPageToken: String? = null
     private var progressTimedOut = false
@@ -89,9 +109,15 @@ class MainActivity : Activity() {
     private lateinit var refreshButton: TextView
     private val pendingWebAudioPermissionRequests = mutableListOf<PermissionRequest>()
     private var audioPermissionRequestInFlight = false
+    private var catStatusReceiverRegistered = false
     private val agentKeyExecutor = Executors.newSingleThreadExecutor()
     private val downloadExecutor = Executors.newSingleThreadExecutor()
     private val systemBackCallback = OnBackInvokedCallback { handleBackPressed() }
+    private val catStatusReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == CatRadioService.ACTION_STATUS) syncCatStateToWeb(intent)
+        }
+    }
 
     private data class Tab(
         val label: String,
@@ -228,6 +254,13 @@ class MainActivity : Activity() {
             settings.setSupportMultipleWindows(false)
             CookieManager.getInstance().setAcceptCookie(true)
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                WebViewCompat.addDocumentStartJavaScript(
+                    this,
+                    DIGI_PERMISSION_GUARD_SCRIPT,
+                    setOf("https://hamlog.online", "https://www.hamlog.online"),
+                )
+            }
             if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
                 WebViewCompat.addWebMessageListener(
                     this,
@@ -245,6 +278,7 @@ class MainActivity : Activity() {
                             val command = message.data ?: return
                             runOnUiThread {
                                 if (isFinishing || isDestroyed || view !== web || !isTrustedHamlog(Uri.parse(web.url.orEmpty()))) return@runOnUiThread
+                                if (handleNativeCatCommand(command)) return@runOnUiThread
                                 when (command) {
                                     "theme:true", "theme:false" -> {
                                         val enabled = command == "theme:true"
@@ -252,8 +286,8 @@ class MainActivity : Activity() {
                                             .putBoolean(DARK_THEME_KEY, enabled).apply()
                                         applyNativeTheme(enabled)
                                     }
-                                    "retry" -> web.loadUrl(activeUrl)
-                                    "home" -> this@MainActivity.openHome()
+                                    "retry" -> retryFailedPage()
+                                    "home" -> navigate("https://hamlog.online/account/")
                                 }
                             }
                         }
@@ -345,15 +379,29 @@ class MainActivity : Activity() {
 
                 override fun onPermissionRequest(request: PermissionRequest) {
                     val origin = request.origin
+                    Log.i("HamlogAudio", "WebView permission request: origin=$origin resources=${request.resources.contentToString()}")
                     val trustedOrigin = origin.scheme.equals("https", ignoreCase = true) &&
                         (origin.host == "hamlog.online" || origin.host?.endsWith(".hamlog.online") == true)
                     val audioResources = request.resources.filter { it == PermissionRequest.RESOURCE_AUDIO_CAPTURE }.toTypedArray()
                     if (!trustedOrigin || audioResources.isEmpty()) {
+                        Log.w("HamlogAudio", "Denied untrusted/non-audio WebView permission request: origin=$origin")
                         request.deny()
                         return
                     }
                     if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-                        request.grant(audioResources)
+                        Log.i("HamlogAudio", "Android RECORD_AUDIO already granted; granting trusted WebView audio capture")
+                        runOnUiThread {
+                            val granted = checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                            runCatching { if (granted) request.grant(audioResources) else request.deny() }
+                                .onSuccess {
+                                    Log.i("HamlogAudio", "WebView audio capture ${if (granted) "granted" else "denied"}")
+                                    if (granted) Toast.makeText(this@MainActivity, "Микрофон передан цифровому журналу", Toast.LENGTH_SHORT).show()
+                                }
+                                .onFailure {
+                                    Log.w("HamlogAudio", "WebView microphone request expired before grant", it)
+                                    Toast.makeText(this@MainActivity, "Запрос микрофона устарел. Нажмите «Разрешить микрофон» ещё раз.", Toast.LENGTH_LONG).show()
+                                }
+                        }
                     } else {
                         pendingWebAudioPermissionRequests.add(request)
                         if (!audioPermissionRequestInFlight) {
@@ -372,6 +420,7 @@ class MainActivity : Activity() {
                 }
 
                 override fun onPermissionRequestCanceled(request: PermissionRequest) {
+                    Log.w("HamlogAudio", "WebView microphone request canceled by Chromium")
                     pendingWebAudioPermissionRequests.remove(request)
                 }
             }
@@ -385,7 +434,8 @@ class MainActivity : Activity() {
                 }
 
                 override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
-                    activeUrl = url
+                    if (!showingNetworkError && isTrustedHamlog(Uri.parse(url))) activeUrl = url
+                    updateDigiAudioRouting()
                     view.visibility = View.INVISIBLE
                     setPageLoadInProgress(true)
                     startProgressTimeout(url)
@@ -398,9 +448,20 @@ class MainActivity : Activity() {
 
                 override fun onPageFinished(view: WebView, url: String) {
                     if (url != view.url) return
+                    updateDigiAudioRouting()
                     injectMobileEnhancements(view, url)
                     cancelProgressTimeout()
                     setPageLoadInProgress(false)
+                    if (Uri.parse(url).path.equals("/account/login.php", ignoreCase = true)) {
+                        view.postDelayed({
+                            if (isFinishing || isDestroyed || view !== web || view.url != url) return@postDelayed
+                            view.evaluateJavascript("(/wwpass|qr\\s*[- ]?code|qr\\s*[- ]?код/i.test((document.body && document.body.innerText) || ''))") { hasLoginContent ->
+                                if (hasLoginContent != "true" && !isFinishing && !isDestroyed && view.url == url) {
+                                    showNetworkError(view, loginIncomplete = true)
+                                }
+                            }
+                        }, 1500)
+                    }
                     view.clearFocus()
                     view.postDelayed({
                         if (!isFinishing && !isDestroyed) {
@@ -481,6 +542,9 @@ class MainActivity : Activity() {
             }
         }
         setContentView(root)
+        audioManager.registerAudioDeviceCallback(audioDeviceCallback, mainHandler)
+        audioDeviceCallbackRegistered = true
+        updateDigiAudioRouting(announce = false)
         if (Build.VERSION.SDK_INT >= 35) root.requestApplyInsets()
         root.requestFocus()
 
@@ -594,12 +658,24 @@ class MainActivity : Activity() {
         return cleaned.ifBlank { if (mimeType == "application/octet-stream") "hamlog-download.bin" else "hamlog-download" }
     }
 
-    private fun showNetworkError(view: WebView) {
+    private fun showNetworkError(view: WebView, loginIncomplete: Boolean = false) {
+        val currentUrl = view.url.orEmpty()
+        val currentUri = Uri.parse(currentUrl)
+        errorRetryUrl = currentUrl.takeIf { isTrustedHamlog(currentUri) && currentUri.path.orEmpty().trimEnd('/').isNotEmpty() }
+            ?: activeUrl.takeIf { isTrustedHamlog(Uri.parse(it)) }
+            ?: "https://hamlog.online/account/"
+        showingNetworkError = true
         val dark = getSharedPreferences(DISPLAY_PREFS, MODE_PRIVATE).getBoolean(DARK_THEME_KEY, false)
         val background = if (dark) "#101b22" else "#f4f8fa"
         val foreground = if (dark) "#edf4f7" else "#091727"
         val secondary = if (dark) "#b0c3cc" else "#667789"
         val button = if (dark) "#67c8bc" else "#1675a8"
+        val heading = if (loginIncomplete) "HAMLOG загрузился не полностью" else "Не удалось открыть страницу"
+        val message = if (loginIncomplete) {
+            "Страница входа не получила необходимые компоненты HAMLOG. Проверьте интернет и повторите загрузку."
+        } else {
+            "Не удалось загрузить страницу HAMLOG. Проверьте подключение, повторите попытку или вернитесь на главную."
+        }
         val html = """
             <!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1">
             <meta charset="utf-8"><style>
@@ -609,13 +685,21 @@ class MainActivity : Activity() {
             h1{font-size:22px;margin:0 0 12px}p{color:$secondary;line-height:1.55;margin:0 0 24px}
             button{border:0;border-radius:14px;padding:14px 24px;background:$button;color:white;font-size:16px;font-weight:600}
             </style></head><body><main><section><div class="icon">⌁</div>
-            <h1>Не удалось открыть страницу</h1>
-            <p>Не удалось загрузить страницу HAMLOG. Проверьте подключение, повторите попытку или вернитесь на главную.</p>
-            <button onclick="HamlogNativeTheme.postMessage('retry')">Повторить</button>
-            <button style="margin-left:8px" onclick="HamlogNativeTheme.postMessage('home')">На главную</button>
+            <h1>$heading</h1>
+            <p>$message</p>
+            <button onclick="location.href='hamlogapp://error/retry'">Повторить</button>
+            <button style="margin-left:8px" onclick="location.href='hamlogapp://error/home'">На главную</button>
             </section></main></body></html>
         """.trimIndent()
         view.loadDataWithBaseURL("https://hamlog.online/", html, "text/html", "UTF-8", null)
+        val errorPageUrl = view.url
+        view.postDelayed({
+            if (!isFinishing && !isDestroyed && view === web && view.url == errorPageUrl) {
+                view.visibility = View.VISIBLE
+                progress.visibility = View.GONE
+                setPageLoadInProgress(false)
+            }
+        }, 500)
     }
 
     private fun refreshTabs() {
@@ -699,6 +783,7 @@ class MainActivity : Activity() {
             "ИНСТРУМЕНТЫ" to listOf(
                 SectionItem(R.drawable.fa_file_download, "Импорт LoTW", "Загрузка подтверждений", "https://hamlog.online/account/import.php"),
                 SectionItem(R.drawable.fa_robot, "HAMLOG Agent", "Приём записанных QSO из WSJT-X на ПК", action = "agent"),
+                SectionItem(R.drawable.fa_broadcast_tower, "CAT · трансивер", "Подключение радио по USB или Bluetooth", action = "cat"),
                 SectionItem(R.drawable.fa_sliders_h, "Настройки", "Аккаунт и безопасность", "https://hamlog.online/account/settings.php"),
                 SectionItem(R.drawable.fa_star, "Подписка", "Тариф и возможности", "https://hamlog.online/account/subscription.php")
             ),
@@ -758,6 +843,7 @@ class MainActivity : Activity() {
                         dialog.dismiss()
                         when (item.action) {
                             "agent" -> startActivity(Intent(this@MainActivity, AgentActivity::class.java))
+                            "cat" -> startActivity(Intent(this@MainActivity, CatActivity::class.java))
                             "about_app" -> showAboutApp()
                             "app_update" -> checkForAppUpdate()
                             else -> navigate(item.url)
@@ -895,11 +981,30 @@ class MainActivity : Activity() {
     }
 
     private fun navigate(url: String) {
+        showingNetworkError = false
+        errorRetryUrl = null
         activeUrl = url; web.loadUrl(url); updateTitle()
+    }
+
+    private fun retryFailedPage() {
+        val target = errorRetryUrl?.takeIf { isTrustedHamlog(Uri.parse(it)) }
+            ?: activeUrl.takeIf { isTrustedHamlog(Uri.parse(it)) }
+            ?: "https://hamlog.online/account/"
+        showingNetworkError = false
+        errorRetryUrl = null
+        activeUrl = target
+        web.visibility = View.INVISIBLE
+        setPageLoadInProgress(true)
+        startProgressTimeout(target)
+        web.loadUrl(target)
     }
 
     private fun openHome() {
         val homeUrl = "https://hamlog.online/account/"
+        if (showingNetworkError) {
+            navigate(homeUrl)
+            return
+        }
         val currentUrl = activeUrl.ifBlank { web.url.orEmpty() }
         val currentPath = runCatching { Uri.parse(currentUrl).path.orEmpty().trimEnd('/') }.getOrDefault("")
         if (currentPath == "/account" && currentUrl.contains("login.php", ignoreCase = true).not()) {
@@ -921,7 +1026,11 @@ class MainActivity : Activity() {
                 setPageLoadInProgress(false)
                 web.stopLoading()
                 web.visibility = View.VISIBLE
-                Toast.makeText(this, "Страница HAMLOG загружается дольше обычного. Можно повторить загрузку кнопкой ↻ или открыть главную.", Toast.LENGTH_LONG).show()
+                if (Uri.parse(url).path.equals("/account/login.php", ignoreCase = true)) {
+                    showNetworkError(web, loginIncomplete = true)
+                } else {
+                    Toast.makeText(this, "Страница HAMLOG загружается дольше обычного. Можно повторить загрузку кнопкой ↻ или открыть главную.", Toast.LENGTH_LONG).show()
+                }
             }
         }
         progressTimeout = timeout
@@ -943,6 +1052,15 @@ class MainActivity : Activity() {
     }
 
     private fun handleWebNavigation(view: WebView, uri: Uri, isMainFrame: Boolean): Boolean {
+        if (uri.scheme.equals("hamlogapp", ignoreCase = true) && uri.host.equals("error", ignoreCase = true)) {
+            if (view === web && showingNetworkError && isMainFrame) {
+                when (uri.path.orEmpty().trim('/')) {
+                    "retry" -> retryFailedPage()
+                    "home" -> navigate("https://hamlog.online/account/")
+                }
+            }
+            return true
+        }
         if (uri.scheme.equals("hamlogagent", ignoreCase = true)) {
             if (isMainFrame && isTrustedHamlog(Uri.parse(view.url ?: ""))) processAgentKey(uri)
             return true
@@ -1351,13 +1469,14 @@ class MainActivity : Activity() {
             audioPermissionRequestInFlight = false
             val pending = pendingWebAudioPermissionRequests.toList()
             pendingWebAudioPermissionRequests.clear()
-            val granted = grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED
+            val granted = checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
             pending.forEach { request ->
-                if (granted) {
+                runCatching {
                     val resources = request.resources.filter { it == PermissionRequest.RESOURCE_AUDIO_CAPTURE }.toTypedArray()
-                    if (resources.isNotEmpty()) request.grant(resources) else request.deny()
-                } else request.deny()
+                    if (granted && resources.isNotEmpty()) request.grant(resources) else request.deny()
+                }.onFailure { Log.w("HamlogAudio", "WebView microphone request expired while Android permission dialog was open", it) }
             }
+            if (granted && pending.isNotEmpty()) Toast.makeText(this, "Микрофон разрешён для HAMLOG DIGI", Toast.LENGTH_SHORT).show()
             if (!granted && pending.isNotEmpty()) {
                 Toast.makeText(this, "Без доступа к микрофону HAMLOG DIGI не сможет принимать аудио", Toast.LENGTH_LONG).show()
                 if (!shouldShowRequestPermissionRationale(android.Manifest.permission.RECORD_AUDIO)) {
@@ -1432,11 +1551,95 @@ class MainActivity : Activity() {
         }
         view.evaluateJavascript(MOBILE_SCROLL_POSITION_SCRIPT, null)
         view.evaluateJavascript(MOBILE_FOCUS_SCRIPT, null)
+        view.evaluateJavascript(MOBILE_CAT_BRIDGE_SCRIPT, null)
         if (Uri.parse(url).path.equals("/account/chat.php", ignoreCase = true)) {
             view.evaluateJavascript(MOBILE_CHAT_FOCUS_SCRIPT, null)
             view.evaluateJavascript(MOBILE_CHAT_LANGUAGE_SCRIPT, null)
         }
         syncStationProfile(view)
+        syncCatStateToWeb()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (!catStatusReceiverRegistered) {
+            val filter = android.content.IntentFilter(CatRadioService.ACTION_STATUS)
+            if (Build.VERSION.SDK_INT >= 33) registerReceiver(catStatusReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            else @Suppress("DEPRECATION") registerReceiver(catStatusReceiver, filter)
+            catStatusReceiverRegistered = true
+        }
+        syncCatStateToWeb()
+    }
+
+    override fun onPause() {
+        val catPrefs = getSharedPreferences(CatRadioService.PREFS, MODE_PRIVATE)
+        if (catPrefs.getBoolean("connected", false)) {
+            startService(Intent(this, CatRadioService::class.java).setAction(CatRadioService.ACTION_PTT)
+                .putExtra(CatRadioService.EXTRA_ENABLED, false))
+        }
+        if (catStatusReceiverRegistered) {
+            runCatching { unregisterReceiver(catStatusReceiver) }
+            catStatusReceiverRegistered = false
+        }
+        super.onPause()
+    }
+
+    private fun handleNativeCatCommand(command: String): Boolean {
+        if (!command.startsWith("cat:")) return false
+        if (command == "cat:unsupported_digital_voice") {
+            Toast.makeText(this, "В CAT-профиле нет команды Digital Voice. Режим останется в журнале HAMLOG; радио не меняю.", Toast.LENGTH_LONG).show()
+            return true
+        }
+        val payload = runCatching { JSONObject(command.removePrefix("cat:")) }.getOrNull() ?: return true
+        when (payload.optString("action")) {
+            "open_cat_settings" -> startActivity(Intent(this, CatActivity::class.java))
+            "set_frequency" -> {
+                val mhz = payload.optDouble("mhz", Double.NaN)
+                val hz = (mhz * 1_000_000.0).toLong()
+                if (mhz.isFinite() && hz in 100_000L..1_300_000_000L) {
+                    startService(Intent(this, CatRadioService::class.java).setAction(CatRadioService.ACTION_SET_FREQUENCY)
+                        .putExtra(CatRadioService.EXTRA_FREQUENCY, hz))
+                }
+            }
+            "set_mode" -> {
+                val mode = payload.optString("mode").uppercase(java.util.Locale.US)
+                if (mode in setOf("USB", "LSB", "CW", "FM", "AM", "DATA", "CW-R", "RTTY")) {
+                    startService(Intent(this, CatRadioService::class.java).setAction(CatRadioService.ACTION_SET_MODE)
+                        .putExtra(CatRadioService.EXTRA_MODE, mode))
+                }
+            }
+            "set_ptt" -> {
+                val enabled = payload.optBoolean("enabled", false)
+                val connected = getSharedPreferences(CatRadioService.PREFS, MODE_PRIVATE).getBoolean("connected", false)
+                if (!enabled || connected) {
+                    startService(Intent(this, CatRadioService::class.java).setAction(CatRadioService.ACTION_PTT)
+                        .putExtra(CatRadioService.EXTRA_ENABLED, enabled))
+                }
+            }
+        }
+        return true
+    }
+
+    private fun syncCatStateToWeb(intent: Intent? = null) {
+        if (!::web.isInitialized || isFinishing || isDestroyed || !isTrustedHamlog(Uri.parse(web.url.orEmpty()))) return
+        val prefs = getSharedPreferences(CatRadioService.PREFS, MODE_PRIVATE)
+        if (intent == null && !CatRadioService.isRunning && prefs.getBoolean("connected", false)) {
+            prefs.edit().putBoolean("connected", false).putBoolean("ptt", false)
+                .putLong("frequency_hz", 0L).putString("radio_mode", "")
+                .putString("status", "Трансивер не подключён").apply()
+        }
+        val connected = intent?.getBooleanExtra(CatRadioService.EXTRA_CONNECTED, prefs.getBoolean("connected", false))
+            ?: prefs.getBoolean("connected", false)
+        val status = intent?.getStringExtra(CatRadioService.EXTRA_STATUS) ?: prefs.getString("status", "Трансивер не подключён").orEmpty()
+        val hz = intent?.getLongExtra(CatRadioService.EXTRA_FREQUENCY, prefs.getLong("frequency_hz", 0L))
+            ?: prefs.getLong("frequency_hz", 0L)
+        val mode = intent?.getStringExtra(CatRadioService.EXTRA_MODE) ?: prefs.getString("radio_mode", "").orEmpty()
+        val ptt = intent?.getBooleanExtra(CatRadioService.EXTRA_PTT, prefs.getBoolean("ptt", false))
+            ?: prefs.getBoolean("ptt", false)
+        val state = JSONObject().put("connected", connected).put("status", status).put("frequencyHz", hz)
+            .put("mode", mode).put("ptt", ptt).toString()
+        web.evaluateJavascript("window.dispatchEvent(new CustomEvent('hamlog:cat', {detail:$state}));", null)
+        web.evaluateJavascript("window.HamlogNativeCat && window.HamlogNativeCat.applyState($state);", null)
     }
 
     private fun syncTextZoomToWebView(view: WebView) {
@@ -1449,7 +1652,109 @@ class MainActivity : Activity() {
         )
     }
 
+    private fun updateDigiAudioRouting(announce: Boolean = true) {
+        val uri = runCatching { Uri.parse(activeUrl) }.getOrNull()
+        val isDigiPage = uri?.host?.endsWith("hamlog.online", ignoreCase = true) == true &&
+            uri.path.orEmpty().contains("onlinedigi", ignoreCase = true)
+        if (!isDigiPage) {
+            restoreDigiAudioRoute()
+            return
+        }
+
+        if (!digiAudioRouteActive) {
+            previousAudioMode = audioManager.mode
+            @Suppress("DEPRECATION")
+            run { previousSpeakerphoneOn = audioManager.isSpeakerphoneOn }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                previousCommunicationDeviceId = audioManager.communicationDevice?.id
+            }
+            digiAudioRouteActive = true
+        }
+
+        val usbOutput = findDuplexUsbAudioOutput()
+        val usbRoute = usbOutput?.let { "usb:${it.id}:${it.productName}" }
+        val routeKey = usbRoute ?: "phone-speaker-mic"
+        if (routeKey == digiAudioRouteKey) return
+
+        val externalSelected = if (usbOutput == null) false else {
+            audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val route = audioManager.availableCommunicationDevices.firstOrNull { it.id == usbOutput.id }
+                route != null && audioManager.setCommunicationDevice(route)
+            } else true // Android 7–11 routes duplex USB audio automatically when connected.
+        }
+
+        if (!externalSelected) {
+            // Do not use Android's voice-call route for acoustic digital modes. Its speech
+            // processing can suppress or reshape the continuous tones that the FT8 decoder needs.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) audioManager.clearCommunicationDevice()
+            else {
+                @Suppress("DEPRECATION")
+                run { audioManager.isSpeakerphoneOn = false }
+            }
+            audioManager.mode = previousAudioMode ?: AudioManager.MODE_NORMAL
+        }
+
+        val usingUsb = usbOutput != null && externalSelected
+        digiAudioRouteKey = if (usingUsb) routeKey else "phone-speaker-mic"
+        if (announce) {
+            val message = if (usingUsb) "Звук DIGI: USB-аудиоинтерфейс «${usbOutput?.productName ?: "USB"}»"
+                else "Звук DIGI: обычный режим микрофона и динамика телефона"
+            Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun findDuplexUsbAudioOutput(): AudioDeviceInfo? {
+        val inputs = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
+            .filter { isUsbAudioType(it.type) }
+        if (inputs.isEmpty()) return null
+        val outputs = (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            audioManager.availableCommunicationDevices.toTypedArray()
+        } else {
+            audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        }).filter { isUsbAudioType(it.type) }
+        return outputs.firstOrNull { output -> inputs.any { input -> sameAudioInterface(input, output) } }
+            ?: outputs.singleOrNull()?.takeIf { inputs.size == 1 }
+    }
+
+    private fun sameAudioInterface(input: AudioDeviceInfo, output: AudioDeviceInfo): Boolean {
+        if (input.id == output.id) return true
+        val inputName = input.productName?.toString()?.trim().orEmpty()
+        val outputName = output.productName?.toString()?.trim().orEmpty()
+        return inputName.isNotBlank() && inputName.equals(outputName, ignoreCase = true)
+    }
+
+    private fun isUsbAudioType(type: Int): Boolean = type == AudioDeviceInfo.TYPE_USB_DEVICE ||
+        type == AudioDeviceInfo.TYPE_USB_HEADSET || type == AudioDeviceInfo.TYPE_USB_ACCESSORY
+
+    private fun restoreDigiAudioRoute() {
+        if (!digiAudioRouteActive) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val previous = previousCommunicationDeviceId?.let { id ->
+                audioManager.availableCommunicationDevices.firstOrNull { it.id == id }
+            }
+            if (previous != null) audioManager.setCommunicationDevice(previous)
+            else audioManager.clearCommunicationDevice()
+        } else {
+            @Suppress("DEPRECATION")
+            run { audioManager.isSpeakerphoneOn = previousSpeakerphoneOn }
+        }
+        previousAudioMode?.let { audioManager.mode = it }
+        previousAudioMode = null
+        previousCommunicationDeviceId = null
+        digiAudioRouteActive = false
+        digiAudioRouteKey = ""
+    }
+
     override fun onDestroy() {
+        pendingWebAudioPermissionRequests.toList().forEach { request -> runCatching { request.deny() } }
+        pendingWebAudioPermissionRequests.clear()
+        audioPermissionRequestInFlight = false
+        restoreDigiAudioRoute()
+        if (audioDeviceCallbackRegistered) {
+            audioManager.unregisterAudioDeviceCallback(audioDeviceCallback)
+            audioDeviceCallbackRegistered = false
+        }
         cancelProgressTimeout()
         if (Build.VERSION.SDK_INT >= 33) onBackInvokedDispatcher.unregisterOnBackInvokedCallback(systemBackCallback)
         if (::web.isInitialized) web.destroy()
@@ -1488,6 +1793,681 @@ class MainActivity : Activity() {
         private fun isTrustedHamlog(uri: Uri): Boolean = uri.scheme.equals("https", ignoreCase = true) &&
             (uri.host.equals("hamlog.online", ignoreCase = true) || uri.host.equals("www.hamlog.online", ignoreCase = true))
         private fun isWebUri(uri: Uri): Boolean = uri.scheme.equals("https", ignoreCase = true)
+        private val DIGI_PERMISSION_GUARD_SCRIPT = """
+            (function(){
+              if(!/\/account\/onlinedigi\.php$/i.test(location.pathname)||!navigator.permissions||window.__hamlogDigiMicGate)return;
+              var permissions=navigator.permissions,nativeQuery=permissions.query.bind(permissions);
+              var guardedQuery=function(descriptor){
+                if(descriptor&&String(descriptor.name||'').toLowerCase()==='microphone'&&!window.__hamlogDigiUserRequestedReceive)return Promise.resolve({state:'prompt'});
+                return nativeQuery(descriptor);
+              };
+              try{Object.defineProperty(permissions,'query',{configurable:true,writable:true,value:guardedQuery});}catch(e){try{permissions.query=guardedQuery;}catch(_){}}
+              window.__hamlogDigiMicGate=true;
+              document.addEventListener('click',function(event){
+                if(!event.isTrusted)return;
+                if(event.target&&event.target.closest&&event.target.closest('#start'))window.__hamlogDigiUserRequestedReceive=true;
+                if(event.target&&event.target.closest&&event.target.closest('#stop'))window.__hamlogDigiUserRequestedReceive=false;
+              },true);
+            })();
+        """.trimIndent()
+        private val MOBILE_CAT_BRIDGE_SCRIPT = """
+            (function(){
+              if(window.HamlogNativeCat && window.HamlogNativeCat.installed) return;
+              var state={connected:false,status:'Трансивер не подключён',frequencyHz:0,mode:'',ptt:false};
+              var nativePttCommanded=false;
+              var pendingRadioMode='',pendingRadioModeAt=0;
+              var pendingDigiFrequencyHz=0,pendingDigiFrequencyAt=0,digiPresetInitialized=false;
+              var pttStartTimer=0,pttStopTimer=0,digiAudioRequestInFlight=false,digiAudioRequestError='',nativeAudioContextConstructor=null,warmTxAudioContext=null,warmTxAudioClose=null,warmTxAudioKeepalive=null,warmTxAudioSink='',digiInitialSafetyApplied=false,activeDigiTxGain=null,digiTxLevelListenerInstalled=false;
+              var badge=document.createElement('div'); badge.id='hamlog-native-cat-status';
+              badge.style.cssText='display:none;position:fixed;z-index:2147483000;top:8px;right:8px;max-width:calc(100vw - 24px);padding:7px 11px;border-radius:18px;background:#103d49;color:#fff;font:600 12px/1.25 sans-serif;box-shadow:0 2px 10px #0003;pointer-events:none';
+              (document.body||document.documentElement).appendChild(badge);
+              var digitalModes={FT8:1,FT4:1,RTTY:1,PSK31:1,JS8:1,MSK144:1,FST4:1,DV:1,DIGITALVOICE:1,DIGITAL_VOICE:1,DSTAR:1};
+              function setControl(el,value){
+                if(!el||el===document.activeElement) return;
+                if(el.tagName==='SELECT'){
+                  var option=Array.prototype.find.call(el.options,function(o){return (o.value+' '+o.text).trim().toUpperCase()===String(value).toUpperCase() || (o.value+' '+o.text).toUpperCase().indexOf(String(value).toUpperCase())>=0;});
+                  if(!option||el.value===option.value) return;
+                  el.value=option.value;
+                }else {if(String(el.value)===String(value)) return; el.value=String(value);}
+                el.dispatchEvent(new Event('input',{bubbles:true})); el.dispatchEvent(new Event('change',{bubbles:true}));
+              }
+              function digiLabel(el){
+                if(!el)return '';
+                var parts=[el.getAttribute('aria-label'),el.getAttribute('name'),el.id,el.getAttribute('placeholder')];
+                if(el.labels)Array.prototype.forEach.call(el.labels,function(l){parts.push(l.innerText||l.textContent||'');});
+                var parent=el.parentElement;
+                for(var i=0;parent&&i<3;i++,parent=parent.parentElement){
+                  var label=parent.querySelector('label,.control-label,.form-label');
+                  if(label)parts.push(label.innerText||label.textContent||'');
+                }
+                return parts.filter(Boolean).join(' ').replace(/\s+/g,' ').trim().toUpperCase();
+              }
+              function digiControl(kind){
+                var direct={callsign:'#mycallsign,#myCallsign,#usecall,[name="mycallsign"],[name="my_call"],#myCall',operator:'#operator,[name="operator"]',band:'#band,[name="band"]',frequency:'#frequency,[name="frequency"],#freq,[name="freq"],#frequencyKHz,[name="frequency_khz"]',mode:'#mode,[name="mode"]'}[kind];
+                var page=document.querySelector('.onlinedigi-settings')||document;
+                var directEl=page.querySelector(direct);
+                if(directEl)return directEl;
+                var patterns={callsign:/MY\s*CALLSIGN|MY\s*CALL|POZIVNOY/,operator:/OPERATOR/,band:/^BAND$|\bBAND\b/,frequency:/FREQUENCY|FREQ(?:UENCY)?\s*,?\s*KHZ/,mode:/^MODE$|\bMODE\b/};
+                return Array.prototype.find.call(page.querySelectorAll('input:not([type="hidden"]),select,textarea'),function(el){return patterns[kind].test(digiLabel(el));})||null;
+              }
+              function applyDigiRadioFields(){
+                if(!/\/account\/onlinedigi\.php$/i.test(location.pathname)||!state.connected||state.frequencyHz<=0)return;
+                var f=digiControl('frequency'),b=digiControl('band'),m=digiControl('mode'),band=bandForHz(state.frequencyHz);
+                var holdFrequency=false;
+                if(pendingDigiFrequencyHz){if(Math.abs(state.frequencyHz-pendingDigiFrequencyHz)<=100)pendingDigiFrequencyHz=0;else if(Date.now()-pendingDigiFrequencyAt<10000)holdFrequency=true;else pendingDigiFrequencyHz=0;}
+                if(!holdFrequency){if(f)setControl(f,(state.frequencyHz/1000).toFixed(3));if(b&&band)setControl(b,band);}
+                // Keep FT8/FT4 and other digital choices in the log; CAT selects the USB audio sideband.
+                if(m&&state.mode){var current=String(m.value||'').toUpperCase();if(!digitalModes[current])setControl(m,({USB:'SSB',LSB:'SSB','CW-R':'CW'})[String(state.mode).toUpperCase()]||state.mode);}
+              }
+              function updateDigiCatStatus(){
+                if(!/\/account\/onlinedigi\.php$/i.test(location.pathname))return;
+                var candidates=Array.prototype.filter.call(document.querySelectorAll('span,div,strong,b'),function(el){
+                  var text=(el.innerText||el.textContent||'').trim();
+                  if(!/^(Disconnected|Connected|Подключено|Отключено)$/i.test(text))return false;
+                  var block=el.parentElement;return block&&/CAT/i.test((block.innerText||block.textContent||'').slice(0,80));
+                });
+                candidates.forEach(function(el){el.textContent=state.connected?'Connected · телефон':'Disconnected';});
+              }
+              function installDigiCatSettingsButton(){
+                if(!/\/account\/onlinedigi\.php$/i.test(location.pathname))return;
+                var button=Array.prototype.find.call(document.querySelectorAll('button,a,[role="button"],input[type="button"],input[type="submit"]'),function(el){
+                  return /CAT\s*\/\s*PTT/i.test((el.innerText||el.value||el.getAttribute('aria-label')||'').replace(/\s+/g,' '));
+                });
+                if(button&&!button.__hamlogCatSettings){button.__hamlogCatSettings=true;button.addEventListener('click',function(e){e.preventDefault();e.stopPropagation();if(e.stopImmediatePropagation)e.stopImmediatePropagation();post('open_cat_settings');},true);}
+              }
+              function hideDigiAudioPermissionModal(){
+                var modal=document.getElementById('audioPermissionModal');if(!modal)return;
+                try{if(window.jQuery&&window.jQuery.fn&&window.jQuery.fn.modal)window.jQuery(modal).modal('hide');}catch(e){}
+                modal.classList.remove('show');modal.setAttribute('aria-hidden','true');modal.removeAttribute('aria-modal');
+                modal.style.setProperty('display','none','important');modal.style.setProperty('visibility','hidden','important');
+                document.querySelectorAll('.modal-backdrop').forEach(function(el){el.remove();});
+                if(document.body)document.body.classList.remove('modal-open');
+              }
+              var activeDigiInputStreams=new Set();
+              var pendingDigiRxMeterFrames=new Set();
+              var nativeDigiRequestAnimationFrame=window.requestAnimationFrame.bind(window),nativeDigiCancelAnimationFrame=window.cancelAnimationFrame.bind(window);
+              if(!window.__hamlogDigiRxMeterRafTracking){
+                window.requestAnimationFrame=function(callback){
+                  if(!callback||callback.name!=='updateRXMeter')return nativeDigiRequestAnimationFrame(callback);
+                  var frameId=0;frameId=nativeDigiRequestAnimationFrame(function(time){pendingDigiRxMeterFrames.delete(frameId);callback(time);});pendingDigiRxMeterFrames.add(frameId);return frameId;
+                };
+                window.cancelAnimationFrame=function(frameId){pendingDigiRxMeterFrames.delete(frameId);return nativeDigiCancelAnimationFrame(frameId);};
+                window.__hamlogDigiRxMeterRafTracking=true;
+              }
+              function stopDigiRxMeterAnimation(){pendingDigiRxMeterFrames.forEach(function(frameId){try{nativeDigiCancelAnimationFrame(frameId);}catch(e){}});pendingDigiRxMeterFrames.clear();}
+              function installDigiInputLifecycle(){
+                var devices=navigator.mediaDevices;if(!devices||devices.__hamlogInputLifecycle)return;
+                var original=devices.getUserMedia&&devices.getUserMedia.bind(devices);if(!original)return;
+                var tracked=function(constraints){return original(constraints).then(function(stream){
+                  if(constraints&&constraints.audio){activeDigiInputStreams.add(stream);stream.getAudioTracks().forEach(function(track){track.addEventListener('ended',function(){if(stream.getAudioTracks().every(function(item){return item.readyState==='ended';}))activeDigiInputStreams.delete(stream);},{once:true});});}
+                  return stream;
+                });};
+                try{Object.defineProperty(devices,'getUserMedia',{configurable:true,writable:true,value:tracked});devices.__hamlogInputLifecycle=true;}catch(e){}
+              }
+              function stopDigiInputCapture(){
+                activeDigiInputStreams.forEach(function(stream){stream.getAudioTracks().forEach(function(track){try{track.stop();}catch(e){}});});
+                activeDigiInputStreams.clear();
+              }
+              function installDigiTxAudioContextReuse(){
+                if(!window.AudioContext||window.AudioContext.__hamlogTxReuse)return;
+                nativeAudioContextConstructor=window.AudioContext;
+                function HamlogAudioContext(options){
+                  if(options&&Number(options.sampleRate)===12000&&warmTxAudioContext&&warmTxAudioContext.state!=='closed')return warmTxAudioContext;
+                  return options?new nativeAudioContextConstructor(options):new nativeAudioContextConstructor();
+                }
+                HamlogAudioContext.prototype=nativeAudioContextConstructor.prototype;
+                try{Object.setPrototypeOf(HamlogAudioContext,nativeAudioContextConstructor);}catch(e){}
+                Object.defineProperty(HamlogAudioContext,'__hamlogTxReuse',{value:true});
+                window.AudioContext=HamlogAudioContext;
+              }
+              function installDigiTxLevelControl(){
+                if(!/\/account\/onlinedigi\.php$/i.test(location.pathname))return;
+                if(!window.__hamlogTxGainCapture&&window.AudioBufferSourceNode){
+                  var sourcePrototype=window.AudioBufferSourceNode.prototype,originalConnect=sourcePrototype.connect;
+                  sourcePrototype.connect=function(destination){
+                    try{if(this.buffer&&this.buffer.sampleRate===12000&&this.buffer.duration>=1&&destination&&destination.gain&&destination.context===this.context)activeDigiTxGain=destination;}catch(e){}
+                    return originalConnect.apply(this,arguments);
+                  };
+                  window.__hamlogTxGainCapture=true;
+                }
+                if(digiTxLevelListenerInstalled)return;
+                digiTxLevelListenerInstalled=true;
+                document.addEventListener('input',function(event){
+                  var slider=event.target;if(!slider||slider.id!=='txPower')return;
+                  var gain=activeDigiTxGain,level=Math.max(0,Math.min(100,Number(slider.value)||0))/100;
+                  if(!gain||!gain.gain)return;
+                  try{var now=gain.context.currentTime;gain.gain.cancelScheduledValues(now);gain.gain.setTargetAtTime(level,now,0.025);}catch(e){}
+                },true);
+              }
+              async function warmDigiTxAudio(){
+                installDigiTxAudioContextReuse();
+                if(!nativeAudioContextConstructor)return false;
+                try{
+                  if(!warmTxAudioContext||warmTxAudioContext.state==='closed'){
+                    warmTxAudioContext=new nativeAudioContextConstructor({sampleRate:12000});
+                    warmTxAudioClose=warmTxAudioContext.close.bind(warmTxAudioContext);
+                    warmTxAudioContext.close=function(){try{return warmTxAudioContext.suspend();}catch(e){return Promise.resolve();}};
+                    var silentGain=warmTxAudioContext.createGain();silentGain.gain.value=0;
+                    warmTxAudioKeepalive=warmTxAudioContext.createOscillator();warmTxAudioKeepalive.connect(silentGain);silentGain.connect(warmTxAudioContext.destination);warmTxAudioKeepalive.start();
+                  }
+                  var output=document.getElementById('audioOutput'),sink=output&&output.value||'';
+                  if(sink&&sink!==warmTxAudioSink&&typeof warmTxAudioContext.setSinkId==='function'){await warmTxAudioContext.setSinkId(sink);warmTxAudioSink=sink;}
+                  if(warmTxAudioContext.state!=='running')await warmTxAudioContext.resume();
+                  return warmTxAudioContext.state==='running';
+                }catch(error){
+                  var status=document.getElementById('status');if(status)status.textContent='Не удалось подготовить аудиовыход: '+String(error&&error.message||error);
+                  return false;
+                }
+              }
+              function suspendDigiTxAudio(){if(warmTxAudioContext&&warmTxAudioContext.state==='running')warmTxAudioContext.suspend().catch(function(){});}
+              function mobileDigiHelp(){
+                if(!/\/account\/onlinedigi\.php$/i.test(location.pathname))return;
+                var qsoCard=document.getElementById('clearQSO')&&document.getElementById('clearQSO').closest('.card');
+                if(qsoCard){
+                  qsoCard.id='hamlogDigiQsoCard';
+                  var qsoHeading=qsoCard.querySelector('.qso-control-heading');
+                  if(qsoHeading&&!document.getElementById('hamlogDigiQsoEmptyHint')){
+                    var qsoHint=document.createElement('div');qsoHint.id='hamlogDigiQsoEmptyHint';
+                    qsoHint.innerHTML='<span>Связь ещё не выбрана. Чтобы ответить станции, откройте «Принятые сообщения» и дважды нажмите её декодированную строку. Для общего вызова нажмите «Вызов CQ».</span><button type="button" id="hamlogDigiGoMessages">Показать расшифровки ↓</button>';
+                    qsoHeading.insertAdjacentElement('afterend',qsoHint);
+                    qsoHint.querySelector('#hamlogDigiGoMessages').addEventListener('click',function(){var section=document.querySelector('.decoded-section');if(section)section.scrollIntoView({behavior:'smooth',block:'start'});});
+                  }
+                  if(!document.getElementById('hamlogDigiQsoMobileStyle')){
+                    var qsoStyle=document.createElement('style');qsoStyle.id='hamlogDigiQsoMobileStyle';
+                    qsoStyle.textContent='@media(max-width:600px){#hamlogDigiQsoCard .card-body{padding:10px!important}#hamlogDigiQsoCard .qso-control-heading{display:flex!important;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin:0 0 8px!important}#hamlogDigiQsoCard .qso-control-heading .audio-controls-title{flex:1 1 180px;font-size:15px!important;line-height:1.3!important;white-space:normal!important}#hamlogDigiQsoCard #clearQSO{margin:0!important;height:auto!important;min-height:32px;padding:6px 10px!important;font-size:12px!important;line-height:1.2!important}#hamlogDigiQsoEmptyHint{margin:0 0 8px;padding:8px 10px;border-radius:8px;background:rgba(0,110,110,.08);font-size:12px;line-height:1.4}#hamlogDigiGoMessages{display:block;margin-top:6px;padding:5px 8px;border:0;border-radius:6px;background:#006c69;color:#fff;font-size:12px;font-weight:700}#hamlogDigiQsoCard .card-body>.d-flex.align-items-center{display:grid!important;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px!important;align-items:stretch!important}#hamlogDigiQsoCard .qso-info-block{box-sizing:border-box;min-width:0!important;width:auto!important;margin:0!important;padding:8px!important;border:1px solid rgba(100,120,130,.35)!important;border-radius:8px}#hamlogDigiQsoCard .qso-label{font-size:11px!important;line-height:1.25!important;white-space:normal!important;overflow-wrap:anywhere!important}#hamlogDigiQsoCard .qso-value{font-size:15px!important;line-height:1.3!important;white-space:normal!important;overflow-wrap:anywhere!important;word-break:normal!important}#hamlogDigiQsoCard .qso-last-block{grid-column:1/-1}#hamlogDigiQsoCard .qso-last-tx{font-size:13px!important}#hamlogDigiQsoCard .qso-tx-frequency{margin-left:0!important}}@media(max-width:340px){#hamlogDigiQsoCard .card-body>.d-flex.align-items-center{grid-template-columns:minmax(0,1fr)}#hamlogDigiQsoCard .qso-last-block{grid-column:auto}}';
+                    document.head.appendChild(qsoStyle);
+                  }
+                  var currentCall=qsoCard.querySelector('#qsoCallsign'),emptyHint=qsoCard.querySelector('#hamlogDigiQsoEmptyHint');
+                  if(emptyHint){var callValue=(currentCall&&currentCall.textContent||'').trim();emptyHint.style.display=callValue&&callValue!=='--'?'none':'block';}
+                  var lastTxLabel=qsoCard.querySelector('#qsoTxMessageLabel');if(lastTxLabel&&lastTxLabel.textContent.trim()!=='Последнее сообщение TX')lastTxLabel.textContent='Последнее сообщение TX';
+                }
+                var anchor=document.getElementById('waterfallContainer'),waterfallCard=anchor&&anchor.closest('.card');
+                if(waterfallCard&&!document.getElementById('hamlogDigiQuickGuide')){
+                  var guide=document.createElement('details');guide.id='hamlogDigiQuickGuide';guide.style.cssText='margin:8px 12px;padding:9px 12px;border:1px solid rgba(0,110,110,.35);border-radius:10px;background:rgba(0,110,110,.07);color:inherit;font:14px/1.45 sans-serif';
+                  guide.innerHTML='<summary style="font-weight:700;cursor:pointer">Как увидеть декоды и начать QSO</summary><div style="padding-top:8px"><p><b>Приём:</b> подключите микрофон телефона к звуку трансивера (через аудиовход или акустически), выберите его в «Аудиовход» и запустите приём. Статус «Приём» означает только декодирование — передача ещё не идёт.</p><p><b>Где сообщения:</b> декодированные FT8/FT4 строки появятся ниже водопада в разделе «Принятые сообщения»: время UTC, уровень dB, тон Hz и текст сообщения. Нажмите на строку дважды, чтобы выбрать станцию и начать обмен. «Текущий QSO» показывает шаги обмена. После финального «73» включённое автосохранение само запишет QSO; «Записать QSO» можно нажать вручную, если нужно сохранить раньше.</p><p><b>Автоответ:</b> включите «Автообмен» и выберите политику ответа. «Первый» отвечает первому подходящему корреспонденту; «Сильнейший», «Слабейший» и «Макс. расстояние» выбирают по этому критерию.</p><p><b>Автоматический CQ:</b> нажмите «Вызов CQ». Программа повторяет вызов по циклам FT8/FT4 и при выбранной политике может сама выбрать ответившую станцию. «Остановить TX» прерывает цикл. Передача разрешена только пока включён переключатель «Разрешить передачу».</p><p><b>Звук и PTT — разные вещи:</b> CAT меняет частоту/режим и может нажимать PTT, но не передаёт цифровой звук. Для звука нужен USB-аудиоканал или акустический путь: динамик телефона рядом с микрофоном станции и VOX на трансивере. Без входящего аудио декодов не будет, без выходящего аудио CQ не попадёт в эфир.</p><p style="margin-bottom:0"><b>Важно:</b> автоматическая последовательность помогает вести обмен, но следите за частотой, мощностью и передачей. Начните с минимальной мощности и убедитесь, что на экране статус «Передача», а не только «Приём».</p><button id="hamlogDigiGoDecoded" type="button" style="margin-top:6px;padding:7px 10px;border:0;border-radius:7px;background:#006c69;color:#fff;font-weight:700">Перейти к принятым сообщениям ↓</button></div>';
+                  waterfallCard.insertAdjacentElement('beforebegin',guide);
+                  guide.querySelector('#hamlogDigiGoDecoded').addEventListener('click',function(){var section=document.querySelector('.decoded-section');if(section)section.scrollIntoView({behavior:'smooth',block:'start'});});
+                }
+                var decoded=document.querySelector('.decoded-section'),output=document.getElementById('output'),body=document.getElementById('outputBody');
+                if(decoded&&output&&body){
+                  var decodedCard=decoded.closest('.card'),decodedBody=decoded.parentElement;
+                  if(decodedCard){decodedCard.id='hamlogDigiDecodedCard';decodedCard.style.setProperty('display','flex','important');decodedCard.style.setProperty('height','auto','important');decodedCard.style.setProperty('min-height','220px','important');decodedCard.style.setProperty('flex','0 0 auto','important');}
+                  if(decodedBody){decodedBody.style.setProperty('display','flex','important');decodedBody.style.setProperty('height','auto','important');decodedBody.style.setProperty('min-height','220px','important');decodedBody.style.setProperty('flex','0 0 auto','important');}
+                  decoded.style.setProperty('display','flex','important');decoded.style.setProperty('height','auto','important');decoded.style.setProperty('min-height','180px','important');decoded.style.setProperty('max-height','none','important');decoded.style.setProperty('flex','0 0 auto','important');decoded.style.setProperty('overflow','visible','important');
+                  var title=decoded.querySelector('.audio-controls-title');if(title&&title.textContent.trim()!=='Принятые сообщения')title.textContent='Принятые сообщения';
+                  var empty=document.getElementById('hamlogDigiDecodedEmpty');if(!empty){empty=document.createElement('div');empty.id='hamlogDigiDecodedEmpty';empty.style.cssText='padding:10px 8px;color:inherit;font-size:13px;opacity:.82';output.appendChild(empty);}
+                  output.style.setProperty('display','block','important');output.style.setProperty('height','220px','important');output.style.setProperty('min-height','180px','important');output.style.setProperty('max-height','260px','important');output.style.setProperty('overflow','auto','important');
+                  empty.textContent=body.children.length?'':'Пока нет распознанных сообщений. Проверьте уровень звука и выбранный аудиовход; декоды появятся здесь.';empty.style.display=body.children.length?'none':'block';
+                  var qsoTitle=document.querySelector('.qso-message-section .audio-controls-title');if(qsoTitle&&qsoTitle.textContent.trim()!=='Текущий QSO и сообщения')qsoTitle.textContent='Текущий QSO и сообщения';
+                  var cqLabel=decoded.querySelector('label[for="cqOnly"]');if(cqLabel&&cqLabel.textContent.trim()!=='Только сообщения CQ')cqLabel.textContent='Только сообщения CQ';
+                  [decoded.querySelector('#clearDecoded'),document.querySelector('#clearCurrent')].forEach(function(button){if(button)button.textContent='Очистить';});
+                  document.querySelectorAll('.digital-message-table thead th').forEach(function(th){if(th.textContent.trim()==='Message')th.textContent='Сообщение';});
+                }
+                var labels={'MY CALLSIGN':'Мой позывной','OPERATOR':'Оператор','BAND':'Диапазон','FREQUENCY, KHZ':'Частота, кГц','MODE':'Режим','CAT':'CAT','AUDIO':'Звук','PTT':'Передача PTT','DECODER':'Декодер','MY ACTIVATION':'Моя активация','WATERFALL':'Водопад спектра','Gain':'Усиление','Palette':'Палитра','Speed':'Скорость декодирования','Decode':'Глубина декодирования','MY QTH':'Мой локатор','CURRENT QSO PATH':'Путь QSO','ACTIVE QSO / QSO CONTROL':'Текущий обмен','TO STATION':'Корреспондент','To Station':'Корреспондент','Grid':'Локатор','TX/RX Report':'Рапорты TX/RX','LAST TX MESSAGE':'Последнее сообщение TX','Last TX message':'Последнее сообщение TX','RX Freq':'Частота приёма','TX Freq':'Частота передачи','CQ only':'Только CQ','Clear':'Очистить','Start / Resume':'Запустить / продолжить','Cycle:':'Цикл приёма','AUDIO & TX CONTROLS':'Звук и передача','TX Audio':'Уровень звука TX','Audio Input':'Звуковой вход','Audio Output':'Звуковой выход','BEHAVIOR':'Автоматизация','Auto Seq':'Автообмен','Save QSO automatically after 73':'Сохранить QSO после 73','Hold TX Freq':'Фиксировать частоту TX','Lock TX=RX':'Одна частота TX/RX','TX even/1st':'Сначала чётный цикл TX','Unanswered repeats':'Повторы без ответа'};
+                document.querySelectorAll('label,.audio-controls-title,.control-label,.form-label,.digital-status-item,.font-weight-bold,.qso-label,.qso-section-title').forEach(function(el){var raw=(el.textContent||'').trim(),translated=labels[raw];if(!translated)return;var walker=document.createTreeWalker(el,NodeFilter.SHOW_TEXT),node;while((node=walker.nextNode())){if((node.textContent||'').trim()){node.textContent=node.textContent.replace(raw,translated);break;}}});
+                var textWalker=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT),textNode;while((textNode=textWalker.nextNode())){var rawText=(textNode.nodeValue||'').trim(),translatedText=labels[rawText];if(translatedText)textNode.nodeValue=textNode.nodeValue.replace(rawText,translatedText);}
+                var callButton=document.querySelector('.qso-macro[data-message="CQ"]');if(callButton){if(callButton.textContent.trim()!=='Вызов CQ')callButton.textContent='Вызов CQ';callButton.setAttribute('title','Запустить автоматический CQ-вызов; для ответа настройте «Автообмен» и политику CQ.');}
+                var txButton=document.getElementById('sendDigital');if(txButton){var txOn=txButton.getAttribute('aria-pressed')==='true',label=txOn?'Передача разрешена':'Разрешить передачу';if(txButton.textContent.trim()!==label)txButton.textContent=label;txButton.setAttribute('aria-label',label);txButton.setAttribute('title',txOn?'Передача вооружена. Нажмите, чтобы запретить дальнейшую передачу.':'Нажмите для разрешения цифровой передачи.');}
+                if(txButton&&!digiInitialSafetyApplied){digiInitialSafetyApplied=true;if(txButton.getAttribute('aria-pressed')==='true'){var stopTx=document.getElementById('stopTX');if(stopTx)stopTx.click();txButton.click();suspendDigiTxAudio();}}
+                var halt=document.getElementById('stopTX');if(halt&&halt.textContent.trim()!=='Остановить TX')halt.textContent='Остановить TX';
+                var log=document.getElementById('logQSO');if(log&&log.textContent.trim()!=='Записать QSO')log.textContent='Записать QSO';
+                var clearQso=document.getElementById('clearQSO');if(clearQso&&clearQso.textContent.trim()!=='Сбросить QSO')clearQso.textContent='Сбросить QSO';
+                var tune=document.getElementById('tune');if(tune){var tuneLabel=tune.classList.contains('btn-cyan-darken-4')?'Тест передачи':'Остановить тест';if(tune.textContent.trim()!==tuneLabel)tune.textContent=tuneLabel;tune.setAttribute('title','Тестовый тон включает передачу. Используйте только при проверенном PTT и минимальной мощности.');}
+                var start=document.getElementById('start');if(start&&start.textContent.trim()!=='Запустить приём')start.textContent='Запустить приём';
+                var stop=document.getElementById('stop');if(stop&&stop.textContent.trim()!=='Остановить приём')stop.textContent='Остановить приём';
+                var auto=document.querySelector('label[for="autoSeq"]');if(auto){if(auto.textContent.trim()!=='Автообмен')auto.textContent='Автообмен';auto.title='Автоматически отправлять следующий шаг QSO после подходящего декода.';}
+                var autoSave=document.querySelector('label[for="autoSaveQso"]');if(autoSave){if(autoSave.textContent.trim()!=='Автосохранение после 73')autoSave.textContent='Автосохранение после 73';}
+                var hold=document.querySelector('label[for="holdTxFrequency"]');if(hold){if(hold.textContent.trim()!=='Фиксировать частоту TX')hold.textContent='Фиксировать частоту TX';}
+                var lock=document.querySelector('label[for="lockTxRx"]');if(lock){if(lock.textContent.trim()!=='Одна частота TX/RX')lock.textContent='Одна частота TX/RX';}
+                var even=document.querySelector('label[for="txEvenFirst"]');if(even){if(even.textContent.trim()!=='Передавать первым в чётном цикле')even.textContent='Передавать первым в чётном цикле';}
+                var policy=document.getElementById('cqAnswerPolicy');if(policy){var policyNames={none:'Не отвечать автоматически',first:'Первый подходящий',strongest:'Самый сильный сигнал',weakest:'Самый слабый сигнал',distance:'Максимальное расстояние'};Array.from(policy.options).forEach(function(option){var base=String(option.value||'').replace(/^cq:\s*/i,'').toLowerCase();if(policyNames[base])option.textContent=policyNames[base];});}
+                [['audioDevice',{default:'Микрофон телефона'}],['audioOutput',{default:'Динамик телефона'}],['txMethod',{vox:'VOX — звук без CAT PTT',cat:'CAT — управление PTT',serial:'Отдельный COM-порт'}]].forEach(function(pair){var select=document.getElementById(pair[0]);if(select)Array.from(select.options).forEach(function(option){var translated=pair[1][option.value];if(translated)option.textContent=translated;});});
+                var helpModal=Array.from(document.querySelectorAll('.modal')).find(function(modal){return /Getting started/.test(modal.innerText||'');});
+                if(helpModal&&!helpModal.__hamlogRussianHelp){var helpBody=helpModal.querySelector('.modal-body'),helpTitle=helpModal.querySelector('.modal-title');if(helpTitle)helpTitle.textContent='Как пользоваться цифровым журналом';if(helpBody)helpBody.innerHTML='<h6>Приём и декоды</h6><p>Выберите свой позывной, диапазон и FT8/FT4. Подключите аудио от трансивера, выберите аудиовход и нажмите «Запустить приём». Декодированные сообщения и позывные находятся ниже водопада, в разделе «Принятые сообщения».</p><h6>Ответ корреспонденту</h6><p>Дважды нажмите строку декода. Откроется текущий QSO и подготовится следующий шаг. «Автообмен» отправляет следующие сообщения по полученным рапортам. Для автоматического выбора отвечающего на CQ выберите политику, отличную от «Не отвечать автоматически».</p><h6>Автоматический CQ</h6><p>Нажмите «Вызов CQ». При выключенной передаче кнопка разрешит TX и запустит вызов по циклам выбранного режима. При включённом автообмене и политике ответа программа может выбрать декодированный ответ и провести последовательность сообщений. «Остановить TX» прекращает текущий вызов и повторы.</p><h6>Звук, CAT и безопасность</h6><p>CAT переключает частоту/режим и может управлять PTT, но не передаёт звук. Цифровой сигнал должен идти на радио через USB-аудиоканал либо через динамик телефона к микрофону трансивера с VOX. Перед эфиром проверьте частоту, режим, аудиовход/выход и PTT на минимальной мощности. Автообмен помогает оператору, но не заменяет контроль эфира.</p>';helpModal.__hamlogRussianHelp=true;}
+              }
+              function installDigiAudioAccessHandler(){
+                if(!/\/account\/onlinedigi\.php$/i.test(location.pathname))return;
+                installDigiInputLifecycle();
+                var button=document.getElementById('allowAudioAccess');if(!button)return;
+                var audioConsentKey='hamlog.android.digi.audio_consent';
+                if(!button.__hamlogNativeAudioHandler){
+                  button.__hamlogNativeAudioHandler=true;
+                  button.addEventListener('click',function(event){
+                  var previouslyAllowed=false;try{previouslyAllowed=localStorage.getItem(audioConsentKey)==='1';}catch(e){}
+                  if((!event.isTrusted&&!previouslyAllowed)||digiAudioRequestInFlight)return;
+                  event.preventDefault();event.stopPropagation();if(event.stopImmediatePropagation)event.stopImmediatePropagation();
+                  digiAudioRequestInFlight=true;digiAudioRequestError='';button.disabled=true;button.innerHTML='<i class="fas fa-spinner fa-spin mr-1"></i> Проверяем микрофон…';
+                  var errorBox=document.getElementById('hamlogNativeAudioError');if(errorBox)errorBox.textContent='';
+                  (async function(){
+                    try{
+                      if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia)throw new Error('Этот WebView не поддерживает захват аудио. Обновите Android System WebView.');
+                      var probe=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
+                      probe.getTracks().forEach(function(track){track.stop();});
+                      try{localStorage.setItem(audioConsentKey,'1');}catch(e){}
+                      var input=document.getElementById('audioDevice'),devices=await navigator.mediaDevices.enumerateDevices(),inputs=devices.filter(function(device){return device.kind==='audioinput';});
+                      if(!inputs.length)throw new Error('Android не обнаружил микрофон. Проверьте разрешение приложения и подключённые аудиоустройства.');
+                      if(input){
+                        var previous=input.value;input.replaceChildren();
+                        inputs.forEach(function(device){var option=document.createElement('option');option.value=device.deviceId;option.textContent=device.label||(/default/i.test(device.deviceId)?'Микрофон телефона':'Аудиовход');input.appendChild(option);});
+                        input.value=inputs.some(function(device){return device.deviceId===previous;})?previous:(inputs.find(function(device){return device.deviceId==='default';})||inputs[0]).deviceId;
+                        input.dispatchEvent(new Event('change',{bubbles:true}));
+                      }
+                      var start=document.getElementById('start');if(!start)throw new Error('На странице не найдена кнопка запуска цифрового приёма.');
+                      start.disabled=false;start.click();
+                      var started=false;
+                      for(var attempt=0;attempt<200;attempt++){
+                        await new Promise(function(resolve){setTimeout(resolve,100);});
+                        var audioStatus=document.getElementById('statusAudio'),decoderStatus=document.getElementById('statusDecoder');
+                        if(audioStatus&&(/\bok\b/i.test(audioStatus.textContent||'')||/\bok\b/i.test(audioStatus.className||''))){started=true;break;}
+                        if(audioStatus&&/(error|ошиб|denied|отказ)/i.test((audioStatus.textContent||'')+' '+(audioStatus.className||'')))break;
+                        if(decoderStatus&&/(error|ошиб|denied|отказ)/i.test((decoderStatus.textContent||'')+' '+(decoderStatus.className||'')))break;
+                      }
+                      if(!started)throw new Error('Микрофон разрешён, но приём не запустился. Проверьте выбранный аудиовход и нажмите «Запустить приём».');
+                      button.disabled=true;button.innerHTML='<i class="fas fa-check mr-1"></i> Микрофон разрешён';
+                      var startHint=document.getElementById('hamlogDigiStartHint');if(startHint)startHint.remove();
+                      hideDigiAudioPermissionModal();
+                    }catch(error){
+                      digiAudioRequestError=String(error&&error.message||'Не удалось получить доступ к микрофону.');
+                      var message=document.getElementById('hamlogNativeAudioError');if(message)message.textContent=digiAudioRequestError;
+                      var startHint=document.getElementById('hamlogDigiStartHint');if(startHint)startHint.textContent='Не удалось включить аудиовход: '+digiAudioRequestError;
+                      button.disabled=false;button.innerHTML='<i class="fas fa-microphone mr-1"></i> Повторить запрос';
+                    }finally{digiAudioRequestInFlight=false;}
+                  })();
+                  },true);
+                }
+                var savedConsent=false;try{savedConsent=localStorage.getItem(audioConsentKey)==='1';}catch(e){}
+                var audioStatus=document.getElementById('statusAudio'),audioReady=audioStatus&&(/\bok\b/i.test(audioStatus.textContent||'')||/\bok\b/i.test(audioStatus.className||''));
+                if(savedConsent&&!audioReady&&!digiAudioRequestInFlight){
+                  button.disabled=false;button.innerHTML='<i class="fas fa-check mr-1"></i> Доступ сохранён';
+                  hideDigiAudioPermissionModal();
+                  var start=document.getElementById('start'),hint=document.getElementById('hamlogDigiStartHint');
+                  if(start&&!hint){hint=document.createElement('div');hint.id='hamlogDigiStartHint';hint.setAttribute('role','status');hint.style.cssText='margin:6px 0;padding:8px 10px;border-radius:8px;background:#edf6f7;color:#385760;font-size:13px;line-height:1.35';start.insertAdjacentElement('beforebegin',hint);}
+                  if(hint)hint.textContent='Доступ к микрофону сохранён. Приём не запущен — нажмите «Запустить приём», когда будете готовы.';
+                  if(start&&!start.__hamlogExplicitStartHint){start.__hamlogExplicitStartHint=true;start.addEventListener('click',function(event){if(!event.isTrusted)return;var currentAudio=document.getElementById('statusAudio'),ready=currentAudio&&(/\bok\b/i.test(currentAudio.textContent||'')||/\bok\b/i.test(currentAudio.className||''));if(ready&&!digiAudioRequestInFlight)return;event.preventDefault();event.stopPropagation();if(event.stopImmediatePropagation)event.stopImmediatePropagation();if(digiAudioRequestInFlight)return;if(hint)hint.textContent='Проверяем доступ к микрофону…';if(!button.disabled)button.click();},true);}
+                }
+              }
+              function installDigiStatusStrip(){
+                if(!/\/account\/onlinedigi\.php$/i.test(location.pathname))return;
+                var grid=document.querySelector('.digital-status-grid'),waterfall=document.getElementById('waterfallContainer'),card=waterfall&&waterfall.closest('.card'),body=card&&card.querySelector('.card-body');
+                var moved=!!(grid&&body&&grid.parentElement!==body);
+                if(moved)body.insertBefore(grid,body.firstChild);
+                var statusCss=document.getElementById('hamlog-digi-status-layout');
+                if(!statusCss){
+                  statusCss=document.createElement('style');statusCss.id='hamlog-digi-status-layout';
+                  statusCss.textContent='@media(max-width:600px){.digital-status-grid{display:grid!important;grid-template-columns:repeat(2,minmax(0,1fr))!important;gap:8px!important;width:100%!important;box-sizing:border-box!important;margin:0 0 12px!important}.digital-status-grid .status-item{display:flex!important;flex-direction:column!important;align-items:flex-start!important;justify-content:center!important;gap:6px!important;box-sizing:border-box!important;min-width:0!important;min-height:66px!important;margin:0!important;padding:8px 10px!important;border:1px solid #d9e3e7!important;border-radius:10px!important;background:#f8fbfc!important;font-size:13px!important;line-height:1.25!important;overflow:hidden!important}.digital-status-grid .status-pill{display:inline-flex!important;align-items:center!important;box-sizing:border-box!important;width:auto!important;max-width:100%!important;min-height:30px!important;padding:4px 9px!important;white-space:normal!important;overflow-wrap:anywhere!important;line-height:1.2!important}.digital-status-grid .status-item>*{max-width:100%!important;min-width:0!important}.digital-status-grid .status-item .status-pill{flex:0 1 auto!important}}html.hamlog-mobile-dark-theme .digital-status-grid .status-item{border-color:#425861!important;background:#1b3039!important;color:#e4eef1!important}';
+                  document.head.appendChild(statusCss);
+                }
+                if(grid&&(!grid.__hamlogMobileStatusLayout||moved)){
+                  grid.style.setProperty('display','grid','important');
+                  grid.style.setProperty('grid-template-columns','repeat(2,minmax(0,1fr))','important');
+                  grid.style.setProperty('gap','6px','important');
+                  grid.style.setProperty('width','100%','important');
+                  grid.style.setProperty('box-sizing','border-box','important');
+                  grid.style.setProperty('margin','0 0 10px','important');
+                  grid.querySelectorAll('.status-item').forEach(function(item){item.style.setProperty('display','flex','important');item.style.setProperty('flex-direction','column','important');item.style.setProperty('align-items','flex-start','important');item.style.setProperty('justify-content','center','important');item.style.setProperty('gap','6px','important');item.style.setProperty('box-sizing','border-box','important');item.style.setProperty('min-width','0','important');item.style.setProperty('min-height','66px','important');item.style.setProperty('margin','0','important');item.style.setProperty('padding','8px 10px','important');item.style.setProperty('overflow','hidden','important');});
+                  grid.querySelectorAll('.status-pill').forEach(function(pill){pill.style.setProperty('max-width','100%','important');pill.style.setProperty('white-space','normal','important');pill.style.setProperty('overflow-wrap','anywhere','important');});
+                  grid.__hamlogMobileStatusLayout=true;
+                }
+                // The in-page CAT/audio/decoder cards now carry this information beside the waterfall.
+                if(badge.style.display!=='none')badge.style.setProperty('display','none','important');
+              }
+              function improveDigiEmptyState(){
+                if(!/\/account\/onlinedigi\.php$/i.test(location.pathname))return;
+                var body=document.getElementById('outputBody');
+                if(!body)return;
+                if(body.querySelector('tr[data-cycle-time]'))return;
+                var cell=Array.prototype.find.call(body.querySelectorAll('td,div,p'),function(el){return /Пока нет распознанных сообщений/i.test(el.textContent||'');});
+                if(!cell||cell.querySelector('.hamlog-digi-empty-help'))return;
+                var help=document.createElement('div');
+                help.className='hamlog-digi-empty-help';
+                help.textContent='Аудиовход подключён, но декодированных сообщений пока нет. Декод появляется после окончания приёмного цикла. Проверьте, что на водопаде видны отдельные узкополосные сигналы FT8 и микрофон телефона слышит динамик трансивера.';
+                help.style.cssText='display:block;margin:10px auto 0;max-width:560px;padding:10px 12px;border-radius:10px;background:#eef7f7;color:#36525d;font-size:14px;line-height:1.45;text-align:left;white-space:normal';
+                cell.appendChild(help);
+              }
+              function installDigiEmptyStateHelp(){
+                if(!/\/account\/onlinedigi\.php$/i.test(location.pathname))return;
+                if(window.__hamlogDigiEmptyStateObserver)return;
+                var body=document.getElementById('outputBody');
+                if(body){
+                  improveDigiEmptyState();
+                  window.__hamlogDigiEmptyStateObserver=new MutationObserver(improveDigiEmptyState);
+                  window.__hamlogDigiEmptyStateObserver.observe(body,{childList:true,subtree:true});
+                }
+              }
+              function installDigiFreshnessIndicator(){
+                if(!/\/account\/onlinedigi\.php$/i.test(location.pathname)||window.__hamlogDigiFreshnessInstalled)return;
+                var body=document.getElementById('outputBody'),output=document.getElementById('output');
+                if(!body||!output||!output.parentElement)return;
+                var indicator=document.getElementById('hamlog-digi-decode-freshness');
+                if(!indicator){
+                  indicator=document.createElement('div');indicator.id='hamlog-digi-decode-freshness';
+                  indicator.style.cssText='display:block;box-sizing:border-box;margin:4px 0 7px;padding:8px 10px;border-radius:9px;background:#edf6f7;color:#385760;font-size:13px;line-height:1.35;white-space:normal';
+                  output.parentElement.insertBefore(indicator,output);
+                }
+                var update=function(){
+                  var rows=body.querySelectorAll('tr[data-cycle-time]'),last=rows.length?Number(rows[rows.length-1].getAttribute('data-cycle-time')):0;
+                  var text='',stale=false;
+                  if(!last||!Number.isFinite(last)){text='Пока нет декодированных сообщений. Приём может идти без распознанных сигналов.';stale=true;}
+                  else{
+                    var age=Math.max(0,Date.now()-last),stamp=new Date(last),utc=stamp.toISOString().slice(11,16);
+                    if(age>90000){var minutes=Math.max(1,Math.floor(age/60000));text='Последний декод: '+utc+' UTC · новых сообщений '+minutes+' мин. Приём аудио активен, но свежих станций декодер пока не распознал.';stale=true;}
+                    else text='Последний декод: '+utc+' UTC · список обновляется';
+                  }
+                  if(indicator.textContent!==text)indicator.textContent=text;
+                  var background=stale?'#fff5df':'#edf6f7',color=stale?'#684c10':'#385760';
+                  if(indicator.style.background!==background)indicator.style.background=background;
+                  if(indicator.style.color!==color)indicator.style.color=color;
+                };
+                update();
+                window.__hamlogDigiFreshnessObserver=new MutationObserver(update);
+                window.__hamlogDigiFreshnessObserver.observe(body,{childList:true,subtree:true});
+                window.__hamlogDigiFreshnessTimer=window.setInterval(update,5000);
+                window.__hamlogDigiFreshnessInstalled=true;
+              }
+              function cleanupDigiAudioBackdrop(){
+                if(!/\/account\/onlinedigi\.php$/i.test(location.pathname))return;
+                installDigiTxAudioContextReuse();installDigiTxLevelControl();mobileDigiHelp();installDigiStatusStrip();installDigiEmptyStateHelp();installDigiFreshnessIndicator();installDigiAutoSaveQso();
+                var modal=document.getElementById('audioPermissionModal');
+                if(modal){
+                  // Keep the mic button usable while letting taps pass through the dim layer to DIGI form controls.
+                  modal.style.setProperty('pointer-events','none','important');
+                  modal.style.setProperty('align-items','flex-end','important');modal.style.setProperty('justify-content','center','important');modal.style.setProperty('padding','8px 12px','important');
+                  var dialog=modal.querySelector('.modal-dialog');if(dialog){dialog.style.setProperty('pointer-events','none','important');dialog.style.setProperty('width','100%','important');dialog.style.setProperty('max-width','520px','important');dialog.style.setProperty('max-height','220px','important');dialog.style.setProperty('margin','0 auto','important');dialog.style.setProperty('overflow','hidden','important');}
+                  var content=modal.querySelector('.modal-content');if(content){content.style.setProperty('max-height','220px','important');content.style.setProperty('overflow','hidden','important');}
+                  var header=modal.querySelector('.modal-header');if(header){header.textContent='Доступ к микрофону';header.style.setProperty('padding','8px 14px','important');header.style.setProperty('font-size','18px','important');}
+                  var body=modal.querySelector('.modal-body');if(body){if(!body.querySelector('#hamlogNativeAudioHelp'))body.innerHTML='<p id="hamlogNativeAudioHelp" style="margin:0">Для приёма и декодирования цифровых сигналов разрешите приложению HAMLOG доступ к микрофону.</p><p id="hamlogNativeAudioError" style="margin:6px 0 0;color:#b3261e"></p>';var message=body.querySelector('#hamlogNativeAudioError');if(message)message.textContent=digiAudioRequestError;body.style.setProperty('padding','8px 14px','important');body.style.setProperty('max-height','80px','important');body.style.setProperty('overflow-y','auto','important');}
+                  var footer=modal.querySelector('.modal-footer');if(footer)footer.style.setProperty('padding','8px 14px','important');
+                  modal.querySelectorAll('button,[role="button"],input[type="button"],input[type="submit"],a').forEach(function(el){el.style.pointerEvents='auto';if(/ALLOW AUDIO ACCESS/i.test((el.innerText||el.value||'')))el.textContent='Разрешить микрофон';});
+                  installDigiAudioAccessHandler();
+                  var style=getComputedStyle(modal),visible=style.display!=='none'&&style.visibility!=='hidden'&&Number(style.opacity||1)>0.05&&modal.getBoundingClientRect().height>0&&modal.getAttribute('aria-hidden')!=='true';
+                  if(visible){document.querySelectorAll('.modal-backdrop').forEach(function(el){el.style.setProperty('pointer-events','none','important');});return;}
+                }
+                // The site's audio prompt can leave an invisible Bootstrap backdrop after mic access is granted.
+                document.querySelectorAll('.modal-backdrop').forEach(function(el){el.remove();});
+                if(document.body)document.body.classList.remove('modal-open');
+              }
+              function bandForHz(hz){
+                var bands=[
+                  [135700,137800,'2200M'],[472000,479000,'630M'],[1800000,2000000,'160M'],[3500000,4000000,'80M'],
+                  [5250000,5450000,'60M'],[7000000,7300000,'40M'],[10100000,10150000,'30M'],[14000000,14350000,'20M'],
+                  [18068000,18168000,'17M'],[21000000,21450000,'15M'],[24890000,24990000,'12M'],[28000000,29700000,'10M'],
+                  [50000000,54000000,'6M'],[70000000,70500000,'4M'],[144000000,148000000,'2M'],[222000000,225000000,'1.25M'],
+                  [420000000,450000000,'70CM'],[1240000000,1300000000,'23CM']
+                ];
+                var found=bands.find(function(b){return hz>=b[0]&&hz<=b[1];}); return found&&found[2];
+              }
+              function frequencyForBand(value,text){
+                var label=String(value||'')+' '+String(text||'');
+                var bands=[
+                  [/\b(?:2200\s*m?|2[.,]2\s*km|136\s*k?hz)\b/i,137000],[/\b(?:630\s*m?|475\s*k?hz)\b/i,475000],
+                  [/\b(?:160\s*m?|1[.,]9\s*mhz)\b/i,1900000],[/\b(?:80\s*m?|3[.,]7\s*mhz)\b/i,3700000],
+                  [/\b(?:60\s*m?|5[.,]3\s*mhz)\b/i,5350000],[/\b(?:40\s*m?|7[.,]1\s*mhz)\b/i,7100000],
+                  [/\b(?:30\s*m?|10[.,]125\s*mhz)\b/i,10125000],[/\b(?:20\s*m?|14\s*mhz)\b/i,14200000],
+                  [/\b(?:17\s*m?|18[.,]1\s*mhz)\b/i,18130000],[/\b(?:15\s*m?|21[.,]2\s*mhz)\b/i,21250000],
+                  [/\b(?:12\s*m?|24[.,]9\s*mhz)\b/i,24940000],[/\b(?:10\s*m?|28[.,]5\s*mhz)\b/i,28500000],
+                  [/\b(?:6\s*m?|50[.,]1\s*mhz)\b/i,50150000],[/\b(?:4\s*m?|70[.,]1\s*mhz)\b/i,70100000],
+                  [/\b(?:2\s*m?|144\s*mhz)\b/i,144200000],[/\b(?:1[.,]25\s*m|222\s*mhz)\b/i,222100000],
+                  [/\b(?:70\s*cm|432\s*mhz)\b/i,432100000],[/\b(?:23\s*cm|1296\s*mhz)\b/i,1296100000]
+                ];
+                var found=bands.find(function(item){return item[0].test(label);});
+                return found?found[1]:0;
+              }
+              var digitalDialFrequencies={
+                FT8:{'160M':1840000,'80M':3573000,'60M':5357000,'40M':7074000,'30M':10136000,'20M':14074000,'17M':18100000,'15M':21074000,'12M':24915000,'10M':28074000,'6M':50313000,'2M':144174000},
+                FT4:{'80M':3575000,'60M':5357000,'40M':7047500,'30M':10140000,'20M':14080000,'17M':18104000,'15M':21140000,'12M':24919000,'10M':28180000,'6M':50318000,'2M':144170000},
+                WSPR:{'160M':1836600,'80M':3568600,'40M':7038600,'30M':10138700,'20M':14095600,'17M':18104600,'15M':21094600,'12M':24924600,'10M':28124600,'6M':50293000,'2M':144489000,'70CM':432300000},
+                JS8:{'160M':1842000,'80M':3578000,'60M':5357000,'40M':7078000,'30M':10130000,'20M':14078000,'17M':18104000,'15M':21078000,'12M':24922000,'10M':28078000,'6M':50318000,'2M':144078000},
+                PSK31:{'160M':1838000,'80M':3580000,'40M':7070000,'30M':10142000,'20M':14070000,'17M':18100000,'15M':21070000,'12M':24920000,'10M':28120000,'6M':50290000},
+                RTTY:{'160M':1810000,'80M':3580000,'40M':7080000,'30M':10140000,'20M':14080000,'17M':18100000,'15M':21080000,'12M':24920000,'10M':28080000},
+                JT65:{'160M':1838000,'80M':3576000,'40M':7076000,'30M':10138000,'20M':14076000,'17M':18102000,'15M':21076000,'12M':24917000,'10M':28076000,'6M':50276000,'2M':144120000},
+                JT9:{'160M':1839000,'80M':3578000,'40M':7078000,'30M':10130000,'20M':14078000,'17M':18104000,'15M':21078000,'12M':24919000,'10M':28078000},
+                MSK144:{'6M':50260000,'2M':144360000}
+              };
+              function digiModeName(control){
+                var raw=String(control&&control.options&&control.selectedIndex>=0?control.options[control.selectedIndex].text:control&&control.value||'FT8').toUpperCase().replace(/[^A-Z0-9]/g,'');
+                return ['FT8','FT4','WSPR','JS8','PSK31','RTTY','JT65','JT9','MSK144','FST4'].find(function(name){return raw.indexOf(name)>=0;})||(raw?'UNSUPPORTED':'FT8');
+              }
+              function digitalFrequencyForBand(value,text,mode){
+                var bandFrequency=frequencyForBand(value,text);if(!bandFrequency)return 0;
+                var band=bandForHz(bandFrequency),table=digitalDialFrequencies[mode||'FT8'];
+                return table&&table[band]||0;
+              }
+              function applyDigiPreset(mode,force){
+                var bandControl=digiControl('band'),frequencyControl=digiControl('frequency');
+                if(!bandControl||!frequencyControl)return 0;
+                var label=bandControl.options&&bandControl.selectedIndex>=0?bandControl.options[bandControl.selectedIndex].text:'',voiceHz=frequencyForBand(bandControl.value,label),dialHz=digitalFrequencyForBand(bandControl.value,label,mode||digiModeName(digiControl('mode')));
+                if(!dialHz)return 0;
+                var currentHz=Number(String(frequencyControl.value||'').replace(',','.'))*1000;
+                if(force||!Number.isFinite(currentHz)||currentHz<=0||Math.abs(currentHz-voiceHz)<500||Math.abs(currentHz-dialHz)<500){
+                  setControl(frequencyControl,(dialHz/1000).toFixed(3));
+                  if(state.connected&&Math.abs(state.frequencyHz-dialHz)>100){pendingDigiFrequencyHz=dialHz;pendingDigiFrequencyAt=Date.now();post('set_frequency',{mhz:dialHz/1000000});}
+                }
+                if(state.connected)requestRadioMode('USB');
+                return dialHz;
+              }
+              function initializeDigiPreset(){
+                if(!/\/account\/onlinedigi\.php$/i.test(location.pathname)||digiPresetInitialized)return;
+                var band=digiControl('band'),frequency=digiControl('frequency');if(!band||!frequency)return;
+                digiPresetInitialized=true;applyDigiPreset(digiModeName(digiControl('mode')),false);
+              }
+              function catModeForLogMode(value,hz){
+                var mode=String(value||'').trim().toUpperCase().replace(/[\s_-]+/g,'');
+                if(mode==='SSB')return hz<10000000?'LSB':'USB';
+                if(mode==='USB'||mode==='LSB'||mode==='CW'||mode==='CWR'||mode==='FM'||mode==='AM'||mode==='DATA'||mode==='RTTY')return mode==='CWR'?'CW-R':mode;
+                // Digital decoding/encoding happens in the phone audio path. On Icom
+                // rigs DATA may select RTTY; keep the radio in USB for FT8/FT4 etc.
+                if(['FT8','FT4','PSK31','JS8','MSK144','FST4','DIGIMODE','DIGITAL'].indexOf(mode)>=0)return 'USB';
+                return null;
+              }
+              function radioModeForLog(mode,select){
+                if(mode==='USB'||mode==='LSB'){
+                  if(select&&select.options&&Array.prototype.some.call(select.options,function(o){return String(o.value+' '+o.text).trim().toUpperCase()===mode;}))return mode;
+                  return 'SSB';
+                }
+                return mode==='CW-R'?'CW':mode;
+              }
+              function requestRadioMode(mode){if(!mode)return;pendingRadioMode=String(mode).toUpperCase();pendingRadioModeAt=Date.now();post('set_mode',{mode:pendingRadioMode});}
+              function applyRadioFields(){
+                if(!state.connected||state.frequencyHz<=0) return;
+                var topFrequency=document.getElementById('frequencytop');
+                // HAMLOG labels this input in kHz. Do not scan the QSO table/filter fields.
+                if(topFrequency) setControl(topFrequency,(state.frequencyHz/1000).toFixed(3));
+                var band=bandForHz(state.frequencyHz),bandSelect=document.getElementById('bandtop');
+                if(band&&bandSelect) setControl(bandSelect,band);
+                var modeSelect=document.getElementById('modetop'),radioMode=String(state.mode||'').toUpperCase();
+                var isDigitalJournal=/\/account\/onlinedigi\.php$/i.test(location.pathname);
+                var maySyncMode=true;
+                if(pendingRadioMode){if(radioMode===pendingRadioMode||(pendingRadioMode==='DATA'&&radioMode==='USB'))pendingRadioMode='';else if(Date.now()-pendingRadioModeAt<8000)maySyncMode=false;else pendingRadioMode='';}
+                if(maySyncMode&&modeSelect&&radioMode&&(isDigitalJournal?!digitalModes[modeSelect.value.toUpperCase()]:true)){
+                  var hamlogMode=radioModeForLog(radioMode,modeSelect);
+                  setControl(modeSelect,hamlogMode);
+                }
+                var qsoForm=document.getElementById('draginputs');
+                if(qsoForm){
+                  var qsoFrequency=document.getElementById('freq');
+                  if(qsoForm.contains(qsoFrequency))setControl(qsoFrequency,(state.frequencyHz/1000).toFixed(3));
+                  var qsoBand=document.getElementById('band');
+                  if(band&&qsoForm.contains(qsoBand))setControl(qsoBand,band);
+                  var qsoMode=document.getElementById('mode'),savedMode=String(qsoMode&&qsoMode.value||'').trim().toUpperCase().replace(/[\s-]+/g,'');
+                  if(maySyncMode&&qsoForm.contains(qsoMode)&&radioMode&&(!isDigitalJournal||!digitalModes[savedMode]))setControl(qsoMode,radioModeForLog(radioMode,qsoMode));
+                }
+              }
+              function setNativePtt(enabled){
+                enabled=!!enabled&&state.connected;
+                if(nativePttCommanded===enabled)return;
+                nativePttCommanded=enabled;
+                post('set_ptt',{enabled:enabled});
+              }
+              function installDigiPttControl(){
+                if(!/\/account\/onlinedigi\.php$/i.test(location.pathname))return;
+                var method=document.getElementById('txMethod'); if(!method)return;
+                var panel=document.getElementById('hamlog-native-digi-ptt');
+                if(!panel){
+                  panel=document.createElement('div'); panel.id='hamlog-native-digi-ptt';
+                  panel.style.cssText='margin:8px 0;padding:10px 12px;border:1px solid #a9c8c7;border-radius:10px;background:#edf7f6;color:#173b45;font:14px/1.45 sans-serif';
+                  panel.innerHTML='<strong>Автоматическая передача PTT</strong><div id="hamlog-native-digi-ptt-note" style="margin-top:5px;font-size:12px;line-height:1.4"></div>';
+                }
+                // The site's PTT selector lives inside a modal that is closed in the app.
+                // Show automatic CAT keying status beside the visible TX audio control.
+                var audioLevel=document.getElementById('txPower'),audioHost=audioLevel&&audioLevel.parentElement;
+                var host=audioHost||method.closest('.form-group,.md-form')||method.parentElement;
+                if(host&&panel.parentElement!==host.parentElement)host.insertAdjacentElement('afterend',panel);
+                var note=panel.querySelector('#hamlog-native-digi-ptt-note');
+                if(note)note.textContent=state.connected?'CAT подключён: PTT автоматически включается перед звуковым кадром FT8/FT4 и выключается после него. Звук идёт через выбранный аудиовыход.':'Для автоматического PTT подключите радио: «Все разделы» → «CAT · трансивер». Без CAT нужен VOX трансивера или ручной PTT.';
+                if(state.connected){if(method.value!=='vox'){method.value='vox';method.dispatchEvent(new Event('change',{bubbles:true}));}method.disabled=true;}
+                else if(method.disabled)method.disabled=false;
+              }
+              function installDigiAutoSaveQso(){
+                if(!/\/account\/onlinedigi\.php$/i.test(location.pathname))return;
+                var checkbox=document.getElementById('autoSaveQso');if(!checkbox)return;
+                var preferenceKey='hamlog.android.digi.auto_save_qso';
+                if(!checkbox.__hamlogAutoSavePreferenceBound){
+                  checkbox.__hamlogAutoSavePreferenceBound=true;
+                  checkbox.addEventListener('change',function(){try{localStorage.setItem(preferenceKey,checkbox.checked?'1':'0');}catch(e){}});
+                }
+                var saved=null;try{saved=localStorage.getItem(preferenceKey);}catch(e){}
+                var shouldSave=saved===null?true:saved==='1';
+                if(checkbox.checked!==shouldSave){
+                  checkbox.checked=shouldSave;
+                  checkbox.dispatchEvent(new Event('input',{bubbles:true}));
+                  checkbox.dispatchEvent(new Event('change',{bubbles:true}));
+                }else if(saved===null){try{localStorage.setItem(preferenceKey,'1');}catch(e){}}
+              }
+              function patchDigiAudioPtt(){
+                var proto=window.AudioBufferSourceNode&&window.AudioBufferSourceNode.prototype;
+                if(!proto||proto.__hamlogNativePttPatched)return;
+                Object.defineProperty(proto,'__hamlogNativePttPatched',{value:true});
+                var originalStart=proto.start;
+                proto.start=function(when){
+                  var duration=this.buffer&&this.buffer.duration;
+                  var txButton=document.getElementById('sendDigital');
+                  var mode=String(document.getElementById('modetop')?.value||'').toUpperCase();
+                  var isDigitalFrame=state.connected&&txButton&&txButton.getAttribute('aria-pressed')==='true'&&
+                    // FT4 audio is about 4.5 s; FT8 is about 12.6 s. Keep this
+                    // limited to complete digital frames while allowing both modes.
+                    (mode==='FT8'||mode==='FT4')&&duration>=3.5&&duration<=16;
+                  if(isDigitalFrame){
+                    if(pttStartTimer)clearTimeout(pttStartTimer);
+                    if(pttStopTimer)clearTimeout(pttStopTimer);
+                    var ahead=typeof when==='number'?Math.max(0,(when-this.context.currentTime)*1000):0;
+                    pttStartTimer=setTimeout(function(){pttStartTimer=0;setNativePtt(true);},Math.max(0,ahead-500));
+                    var release=function(){if(pttStartTimer){clearTimeout(pttStartTimer);pttStartTimer=0;}if(pttStopTimer)clearTimeout(pttStopTimer);pttStopTimer=setTimeout(function(){pttStopTimer=0;setNativePtt(false);},120);};
+                    this.addEventListener('ended',release,{once:true});
+                    pttStopTimer=setTimeout(release,Math.max(0,ahead)+duration*1000+500);
+                  }
+                  return originalStart.apply(this,arguments);
+                };
+              }
+              function paint(){
+                badge.style.display=state.connected?'block':'none';
+                installDigiTxAudioContextReuse();installDigiTxLevelControl();mobileDigiHelp();installDigiStatusStrip();
+                installDigiCatSettingsButton();
+                updateDigiCatStatus();
+                applyDigiRadioFields();
+                installDigiPttControl();
+                installDigiAutoSaveQso();
+                patchDigiAudioPtt();
+                if(!state.connected){setNativePtt(false);initializeDigiPreset();return;}
+                var mhz=state.frequencyHz>0?(state.frequencyHz/1000000).toFixed(6)+' MHz':'';
+                badge.textContent='CAT · '+[mhz,state.mode].filter(Boolean).join(' · ');
+                applyRadioFields();
+                initializeDigiPreset();
+              }
+              function post(action,values){try{if(window.HamlogNativeTheme&&window.HamlogNativeTheme.postMessage)window.HamlogNativeTheme.postMessage('cat:'+JSON.stringify(Object.assign({action:action},values||{})));}catch(e){}}
+              window.HamlogNativeCat={installed:true,getState:function(){return Object.assign({},state);},setFrequency:function(mhz){var n=Number(mhz);if(Number.isFinite(n)&&n>0)post('set_frequency',{mhz:n});},setMode:function(mode){post('set_mode',{mode:String(mode||'').toUpperCase()});},setPtt:setNativePtt,applyState:function(next){state=Object.assign(state,next||{});if(!state.connected)setNativePtt(false);paint();}};
+              window.addEventListener('hamlog:cat',function(e){window.HamlogNativeCat.applyState(e.detail);});
+              var lastTopSelectorChange=0,lastEditablePointerAt=0;
+              document.addEventListener('pointerdown',function(e){var field=e.target&&e.target.closest&&e.target.closest('input:not([type="hidden"]),textarea,[contenteditable="true"]');if(field&&field.id!=='band'&&field.id!=='mode')lastEditablePointerAt=Date.now();},true);
+              function blurAutoFocusedEditor(){
+                if(Date.now()-lastTopSelectorChange>1400||lastEditablePointerAt>=lastTopSelectorChange)return;
+                var active=document.activeElement;
+                if(active&&active.matches('input:not([type="hidden"]):not([type="button"]):not([type="submit"]),textarea,[contenteditable="true"]'))active.blur();
+              }
+              document.addEventListener('change',function(e){
+                var t=e.target;if(!t||!t.matches('input,select'))return;
+                if(e.isTrusted&&/\/account\/onlinedigi\.php$/i.test(location.pathname)){
+                  var kind=['band','frequency','mode'].find(function(k){return digiControl(k)===t;});
+                  if(kind==='band'){
+                    var selectedMode=digiControl('mode'),modeName=digiModeName(selectedMode),bandText=t.options&&t.selectedIndex>=0?t.options[t.selectedIndex].text:'',dialHz=digitalFrequencyForBand(t.value,bandText,modeName),frequencyControl=digiControl('frequency');
+                    if(dialHz){if(frequencyControl)setControl(frequencyControl,(dialHz/1000).toFixed(3));if(state.connected){pendingDigiFrequencyHz=dialHz;pendingDigiFrequencyAt=Date.now();post('set_frequency',{mhz:dialHz/1000000});requestRadioMode('USB');}}
+                  }else if(kind==='frequency'){
+                    var digiKhz=Number(String(t.value).replace(',','.'));if(state.connected&&Number.isFinite(digiKhz)&&digiKhz>=100&&digiKhz<=1300000){pendingDigiFrequencyHz=Math.round(digiKhz*1000);pendingDigiFrequencyAt=Date.now();post('set_frequency',{mhz:digiKhz/1000});}
+                  }else if(kind==='mode'){
+                    var requestedModeName=digiModeName(t),bandControl=digiControl('band'),selectedBandText=bandControl&&bandControl.options&&bandControl.selectedIndex>=0?bandControl.options[bandControl.selectedIndex].text:'',modeFrequency=digitalFrequencyForBand(bandControl&&bandControl.value,selectedBandText,requestedModeName),frequencyField=digiControl('frequency');
+                    if(modeFrequency){if(frequencyField)setControl(frequencyField,(modeFrequency/1000).toFixed(3));if(state.connected){pendingDigiFrequencyHz=modeFrequency;pendingDigiFrequencyAt=Date.now();post('set_frequency',{mhz:modeFrequency/1000000});requestRadioMode('USB');}}
+                  }
+                }
+                if(e.isTrusted&&((t.tagName==='SELECT'&&(t.id==='bandtop'||t.id==='modetop'))||t.id==='band'||t.id==='mode')){
+                  lastTopSelectorChange=Date.now();
+                  [0,80,220,500,900,1300].forEach(function(delay){setTimeout(blurAutoFocusedEditor,delay);});
+                }
+                if(!e.isTrusted)return;
+                if((t.id==='bandtop'||t.id==='band')&&!/\/account\/onlinedigi\.php$/i.test(location.pathname)){
+                  if(!state.connected)return;
+                  var selectedBand=t.tagName==='SELECT'&&t.selectedIndex>=0?t.options[t.selectedIndex].text:'';
+                  var targetHz=frequencyForBand(t.value,selectedBand);
+                  if(targetHz>0){
+                    var freqField=t.id==='band'?document.getElementById('freq'):document.getElementById('frequencytop');
+                    if(freqField)setControl(freqField,(targetHz/1000).toFixed(3));
+                    post('set_frequency',{mhz:targetHz/1000000});
+                    var logMode=t.id==='band'?document.getElementById('mode'):document.getElementById('modetop');
+                    var selectedLogMode=logMode&&logMode.tagName==='SELECT'&&logMode.selectedIndex>=0?logMode.options[logMode.selectedIndex].text:(logMode&&logMode.value);
+                    var radioMode=catModeForLogMode(selectedLogMode,targetHz);
+                    if(radioMode)requestRadioMode(radioMode);
+                  }
+                }else if(t.id==='frequencytop'||t.id==='freq'){
+                  if(!state.connected)return;
+                  var khz=Number(String(t.value).replace(',','.'));
+                  if(state.connected&&Number.isFinite(khz)&&khz>=100&&khz<=1300000)post('set_frequency',{mhz:khz/1000});
+                }else if((t.id==='modetop'||t.id==='mode')&&state.connected&&!(/\/account\/onlinedigi\.php$/i.test(location.pathname)&&digiControl('mode')===t)){
+                  var selected=String(t.value||'').trim().toUpperCase();
+                  var selectedText=t.options&&t.selectedIndex>=0?t.options[t.selectedIndex].text:'';
+                  if(/digital\s*voice|\bDV\b/i.test(selected+' '+selectedText)){
+                    if(window.HamlogNativeTheme&&window.HamlogNativeTheme.postMessage)window.HamlogNativeTheme.postMessage('cat:unsupported_digital_voice');
+                  }else {
+                    var frequencyField=t.id==='mode'?document.getElementById('freq'):document.getElementById('frequencytop');
+                    var currentHz=state.frequencyHz;
+                    if(!(currentHz>0)&&frequencyField){var khz=Number(String(frequencyField.value).replace(',','.'));if(Number.isFinite(khz))currentHz=khz*1000;}
+                    var requestedMode=catModeForLogMode(selectedText||selected,currentHz);
+                    if(requestedMode)requestRadioMode(requestedMode);
+                  }
+                }
+              },true);
+              document.addEventListener('click',function(e){var target=e.target&&e.target.closest&&e.target.closest('#stopTX');if(target)setNativePtt(false);var enable=e.target&&e.target.closest&&e.target.closest('#sendDigital');if(enable)setTimeout(function(){if(enable.getAttribute('aria-pressed')!=='true')setNativePtt(false);},80);},true);
+              document.addEventListener('click',function(e){var stop=e.target&&e.target.closest&&e.target.closest('#stop');if(stop){setNativePtt(false);suspendDigiTxAudio();setTimeout(function(){stopDigiInputCapture();stopDigiRxMeterAnimation();},250);}},true);
+              document.addEventListener('click',function(e){
+                if(!e.isTrusted)return;
+                var toggle=e.target&&e.target.closest&&e.target.closest('#sendDigital');
+                if(toggle){if(toggle.getAttribute('aria-pressed')==='true')suspendDigiTxAudio();else warmDigiTxAudio();return;}
+                var halt=e.target&&e.target.closest&&e.target.closest('#stopTX');if(halt){suspendDigiTxAudio();return;}
+                var macro=e.target&&e.target.closest&&e.target.closest('.qso-macro[data-message]');if(macro)warmDigiTxAudio();
+              },true);
+              document.addEventListener('click',function(e){
+                var settings=e.target&&e.target.closest&&e.target.closest('button,a,[role="button"],input[type="button"],input[type="submit"]');
+                if(settings&&/CAT\s*\/\s*PTT/i.test((settings.innerText||settings.value||settings.getAttribute('aria-label')||'').replace(/\s+/g,' '))){e.preventDefault();e.stopPropagation();if(e.stopImmediatePropagation)e.stopImmediatePropagation();post('open_cat_settings');}
+              },true);
+              document.addEventListener('visibilitychange',function(){if(document.hidden){setNativePtt(false);suspendDigiTxAudio();}});
+              window.addEventListener('pagehide',function(){setNativePtt(false);stopDigiInputCapture();if(warmTxAudioContext&&warmTxAudioClose)warmTxAudioClose().catch(function(){});});
+              window.addEventListener('pageshow',paint); window.addEventListener('hamlog:cat',paint);
+              paint(); cleanupDigiAudioBackdrop();
+              var lastDigiBackdropCleanupAt=Date.now();
+              if(/\/account\/onlinedigi\.php$/i.test(location.pathname)){
+                var digiPresetObserver=new MutationObserver(function(){initializeDigiPreset();if(digiPresetInitialized)digiPresetObserver.disconnect();});
+                digiPresetObserver.observe(document.documentElement,{childList:true,subtree:true});
+                window.setTimeout(function(){digiPresetObserver.disconnect();},15000);
+              }
+              var digiWatchdog=function(){
+                if(Date.now()-lastDigiBackdropCleanupAt>=1000){lastDigiBackdropCleanupAt=Date.now();cleanupDigiAudioBackdrop();}
+                if(!state.connected){setNativePtt(false);window.setTimeout(digiWatchdog,1000);return;}
+                var txButton=document.getElementById('sendDigital'),isTxEnabled=txButton&&txButton.getAttribute('aria-pressed')==='true';
+                var pageBusy=window.hamlogDigitalTxBusy===true,transmitting=isTxEnabled&&pageBusy;
+                if(transmitting)setNativePtt(true);
+                else if(nativePttCommanded&&!pageBusy&&!pttStopTimer)setNativePtt(false);
+                window.setTimeout(digiWatchdog,transmitting||nativePttCommanded||pttStopTimer?100:1000);
+              };
+              window.setTimeout(digiWatchdog,1000);
+            })();
+        """.trimIndent()
         private val STATION_PROFILE_SCRIPT = """
             (function() {
               var validCall = function(value) {
@@ -1971,8 +2951,6 @@ class MainActivity : Activity() {
                 css.textContent = `
                 *, *::before, *::after { box-sizing:border-box !important; }
                 html, body { min-width:0 !important; width:100% !important; max-width:100% !important; overflow-x:hidden !important; }
-                a.button-collapse, .button-collapse, .navbar-toggler, .navbar-toggle,
-                .sidenav-trigger { display:none !important; }
                 body { overflow-wrap:anywhere; }
                 img, video, canvas, svg { max-width:100% !important; height:auto; }
                 iframe { width:100% !important; max-width:100% !important; }
@@ -2034,7 +3012,8 @@ class MainActivity : Activity() {
                   #support-form textarea { height:180px !important; min-height:180px !important; max-height:40vh !important; resize:vertical !important; scroll-margin-top:90px !important; scroll-margin-bottom:90px !important; }
                   #support-form .support-submit { display:block !important; width:100% !important; min-height:48px !important; margin:12px 0 0 !important; white-space:normal !important; }
                   .navbar, .navbar .container, .navbar .container-fluid { width:100% !important; flex-wrap:wrap !important; }
-                  .navbar-nav, .navbar-collapse { display:flex !important; flex-wrap:wrap !important; width:100% !important; }
+                  .navbar-nav { flex-wrap:wrap !important; width:100% !important; }
+                  .navbar-collapse { width:100% !important; max-width:100% !important; }
                   .navbar-fixed-top, .navbar.fixed-top, .fixed-top { position:relative !important; }
                   main { margin-top:0 !important; padding-top:8px !important; }
                   main .jumbotron { margin-bottom:8px !important; }

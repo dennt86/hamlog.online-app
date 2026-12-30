@@ -5,7 +5,6 @@ plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
-
 val releaseSigningDirectory = System.getenv("LOCALAPPDATA")?.let { file("$it/HAMLOG/release-signing") }
     ?: file("${System.getProperty("user.home")}/.local/share/hamlog/release-signing")
 val releaseSigningPropertiesFile = File(releaseSigningDirectory, "keystore.properties")
@@ -22,8 +21,8 @@ android {
         applicationId = "online.hamlog.mobile"
         minSdk = 24
         targetSdk = 36
-        versionCode = 79
-        versionName = "1.7.50"
+        versionCode = 111
+        versionName = "1.7.82"
     }
     compileOptions {
         isCoreLibraryDesugaringEnabled = true
@@ -63,6 +62,11 @@ android.packaging.jniLibs.useLegacyPackaging = true
 
 dependencies {
     implementation("androidx.webkit:webkit:1.18.0")
+    implementation("com.github.mik3y:usb-serial-for-android:3.12.0") {
+        // This Java-only library's JitPack POM pins Kotlin stdlib 2.2.10, while the app
+        // uses Kotlin 2.0.21. The application already supplies its matching stdlib.
+        exclude(group = "org.jetbrains.kotlin", module = "kotlin-stdlib")
+    }
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
     testImplementation("junit:junit:4.13.2")
 }

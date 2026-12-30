@@ -5,6 +5,9 @@ import android.app.AlertDialog
 import android.app.DatePickerDialog
 import android.app.TimePickerDialog
 import android.content.Intent
+import android.content.Context
+import android.content.BroadcastReceiver
+import android.content.IntentFilter
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
@@ -58,11 +61,28 @@ class QsoEntryActivity : Activity() {
     private lateinit var stationCallLabel: TextView
     private lateinit var stationCallHelp: TextView
     private lateinit var status: TextView
+    private lateinit var catStatus: TextView
     private lateinit var zoomOutButton: TextView
     private lateinit var zoomInButton: TextView
     private var textZoomPercent = 100
     private val baseTextSizes = linkedMapOf<TextView, Float>()
     private val uploadingOutboxIds = mutableSetOf<String>()
+    private var catReceiverRegistered = false
+    private var catConnected = false
+    private var catFrequencyHz = 0L
+    private var catRadioMode = ""
+    private var modeUserSelected = false
+    private val catUpdates = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != CatRadioService.ACTION_STATUS) return
+            applyCatState(
+                intent.getBooleanExtra(CatRadioService.EXTRA_CONNECTED, false),
+                intent.getLongExtra(CatRadioService.EXTRA_FREQUENCY, 0L),
+                intent.getStringExtra(CatRadioService.EXTRA_MODE).orEmpty(),
+                intent.getStringExtra(CatRadioService.EXTRA_STATUS).orEmpty(),
+            )
+        }
+    }
     private val darkMode get() = getSharedPreferences(MainActivity.DISPLAY_PREFS, MODE_PRIVATE)
         .getBoolean(MainActivity.DARK_THEME_KEY, false)
     private val screenColor get() = if (darkMode) Color.rgb(12, 20, 26) else BACKGROUND
@@ -137,6 +157,21 @@ class QsoEntryActivity : Activity() {
         radioCard.addView(sectionTitle("Параметры связи"))
         val savedQso = getSharedPreferences(MANUAL_QSO_PREFS, MODE_PRIVATE)
         val availableModes = listOf("FT8", "FT4", "SSB", "USB", "LSB", "CW", "FM", "AM", "RTTY", "PSK31", "JS8", "MSK144", "FST4")
+        val hasUnfinishedDraft = listOf(KEY_DRAFT_CALL, KEY_DRAFT_GRID, KEY_DRAFT_COMMENTS)
+            .any { !savedQso.getString(it, null).isNullOrBlank() }
+        val catPrefs = getSharedPreferences(CatRadioService.PREFS, MODE_PRIVATE)
+        val catModeDefault = if (catPrefs.getBoolean("connected", false)) catPrefs.getString("radio_mode", "").orEmpty().uppercase(Locale.US) else ""
+        val defaultFrequency = catPrefs.getLong("frequency_hz", 0L).takeIf { it > 0L }
+            ?: savedQso.getString(KEY_FREQUENCY, "")?.replace(',', '.')?.toDoubleOrNull()?.let { (it * 1_000_000).toLong() }
+            ?: 0L
+        val defaultSideband = when {
+            catModeDefault == "USB" || catModeDefault == "LSB" -> catModeDefault
+            catModeDefault == "CW-R" -> "CW"
+            catModeDefault == "CW" -> "CW"
+            catModeDefault == "FM" || catModeDefault == "AM" -> catModeDefault
+            defaultFrequency in 1_800_000L..4_000_000L || defaultFrequency in 7_000_000L..7_300_000L -> "LSB"
+            else -> "USB"
+        }
         mode = Spinner(this).apply {
             adapter = object : ArrayAdapter<String>(this@QsoEntryActivity, android.R.layout.simple_spinner_item, availableModes) {
                 private fun modeText(position: Int, dropdown: Boolean) = TextView(this@QsoEntryActivity).apply {
@@ -153,13 +188,23 @@ class QsoEntryActivity : Activity() {
             }
             backgroundTintList = ColorStateList.valueOf(if (darkMode) mutedTextColor else borderColor)
             contentDescription = "Режим работы"
-            setSelection(availableModes.indexOf(savedQso.getString(KEY_DRAFT_MODE, savedQso.getString(KEY_MODE, "FT8"))).coerceAtLeast(0))
+            val savedMode = if (hasUnfinishedDraft) savedQso.getString(KEY_DRAFT_MODE, null) else null
+            setSelection(availableModes.indexOf(savedMode?.uppercase(Locale.US) ?: defaultSideband).coerceAtLeast(0))
         }
         radioCard.addView(label("Режим"))
         radioCard.addView(mode, fullWidth())
+        mode.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) { modeUserSelected = true }
+        }
         frequency = field("Частота, МГц * (например, 14,074)", InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL)
         frequency.setText(draftValue(KEY_DRAFT_FREQUENCY, savedQso.getString(KEY_FREQUENCY, "")))
         radioCard.addView(frequency, fullWidth().apply { topMargin = dp(8) })
+        catStatus = label("CAT не подключён. При подключении частота из трансивера подставится сюда автоматически.")
+        radioCard.addView(catStatus, fullWidth().apply { topMargin = dp(5) })
+        frequency.setOnFocusChangeListener { _, hasFocus ->
+            if (!hasFocus && catConnected) applyCatState(true, catFrequencyHz, catRadioMode, "Подключено")
+        }
         val reportRow = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         reportSent = field("RST передан", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS)
             .apply { setText(draftValue(KEY_DRAFT_RST_SENT, savedQso.getString(KEY_RST_SENT, "59"))) }
@@ -698,10 +743,61 @@ class QsoEntryActivity : Activity() {
     }
     private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
 
-    override fun onResume() { super.onResume(); if (::authButton.isInitialized) refreshAuthorization(); refreshOutbox() }
-    override fun onDestroy() { executor.shutdownNow(); super.onDestroy() }
+    override fun onResume() {
+        super.onResume()
+        if (!catReceiverRegistered) {
+            val filter = IntentFilter(CatRadioService.ACTION_STATUS)
+            if (Build.VERSION.SDK_INT >= 33) registerReceiver(catUpdates, filter, Context.RECEIVER_NOT_EXPORTED)
+            else @Suppress("DEPRECATION") registerReceiver(catUpdates, filter)
+            catReceiverRegistered = true
+        }
+        val prefs = getSharedPreferences(CatRadioService.PREFS, MODE_PRIVATE)
+        applyCatState(
+            prefs.getBoolean("connected", false), prefs.getLong("frequency_hz", 0L),
+            prefs.getString("radio_mode", "").orEmpty(), prefs.getString("status", "Трансивер не подключён").orEmpty(),
+        )
+        if (::authButton.isInitialized) refreshAuthorization()
+        refreshOutbox()
+    }
+
+    override fun onPause() {
+        if (catReceiverRegistered) {
+            runCatching { unregisterReceiver(catUpdates) }
+            catReceiverRegistered = false
+        }
+        super.onPause()
+    }
+
+    private fun applyCatState(connected: Boolean, frequencyHz: Long, radioMode: String, message: String) {
+        catConnected = connected
+        if (frequencyHz > 0L) catFrequencyHz = frequencyHz
+        if (radioMode.isNotBlank()) catRadioMode = radioMode
+        val displayedFrequency = catFrequencyHz.takeIf { it > 0L }
+            ?.let { String.format(Locale.US, "%.6f", it / 1_000_000.0) }
+        catStatus.text = if (!connected) {
+            "CAT отключён${message.takeIf { it.startsWith("Не подключено") || it.startsWith("Связь с радио потеряна") }?.let { " · $it" } ?: displayedFrequency?.let { " · последняя частота $it МГц" }.orEmpty()}"
+        } else {
+            "CAT подключён${displayedFrequency?.let { " · $it МГц" } ?: " · считываю частоту"}" +
+                catRadioMode.takeIf { it.isNotBlank() }?.let { " · радио: $it" }.orEmpty()
+        }
+        if (!connected) return
+        if (displayedFrequency != null && !frequency.hasFocus() && frequency.text.toString() != displayedFrequency) {
+            frequency.setText(displayedFrequency)
+        }
+        // CAT reports the rig's RF mode (often USB) while DIGI QSO records need the
+        // actual mode selected by the decoder (FT8/FT4/JS8/etc.). Preserve those.
+        val mappedMode = when (catRadioMode.uppercase(Locale.US)) {
+            "USB", "LSB" -> catRadioMode.uppercase(Locale.US)
+            "CW-R" -> "CW"
+            "DATA" -> "USB"
+            else -> catRadioMode.uppercase(Locale.US).takeIf { it in availableQsoModes }
+        }
+        val position = mappedMode?.let { availableQsoModes.indexOf(it) } ?: -1
+        if (!modeUserSelected && position >= 0 && mode.selectedItemPosition != position) mode.setSelection(position)
+    }
 
     companion object {
+        private val availableQsoModes = listOf("FT8", "FT4", "SSB", "USB", "LSB", "CW", "FM", "AM", "RTTY", "PSK31", "JS8", "MSK144", "FST4")
         private const val MANUAL_QSO_PREFS = "manual_qso_preferences"
         private const val KEY_MODE = "last_mode"
         private const val KEY_FREQUENCY = "last_frequency_mhz"

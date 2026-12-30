@@ -1,0 +1,12 @@
+The RigIni.zip archive is copied from the official OmniRig rig-description download:
+https://www.dxatlas.com/OmniRig/Files/RigIni.zip
+
+OmniRig describes this archive as a collection of external rig description files.
+The individual INI files retain their original author and modification comments.
+OmniRig project information and the rig-description format:
+https://dxatlas.com/OmniRig/
+https://dxatlas.com/OmniRig/IniStru.txt
+
+These radio profile files are third-party compatibility data. HAMLOG does not
+claim authorship of the individual rig descriptions. Their source comments are
+preserved inside RigIni.zip.
