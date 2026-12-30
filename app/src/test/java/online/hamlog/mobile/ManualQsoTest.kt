@@ -47,4 +47,13 @@ class ManualQsoTest {
         val adif = input().copy(operator = "r8cew").toAgentQso().toAdif()
         assertTrue(adif.contains("<operator:5>R8CEW"))
     }
+
+    @Test fun convertsEnteredLocalTimeToUtc() {
+        val previous = java.util.TimeZone.getDefault()
+        java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("Asia/Yekaterinburg"))
+        try {
+            val adif = input().copy(dateTimeOn = LocalDateTime.of(2026, 11, 22, 2, 15), dateTimeOff = LocalDateTime.of(2026, 11, 22, 2, 16)).toAgentQso().toAdif()
+            assertTrue(adif, adif.contains("<qso_date:8>20261121<time_on:6>211500"))
+        } finally { java.util.TimeZone.setDefault(previous) }
+    }
 }

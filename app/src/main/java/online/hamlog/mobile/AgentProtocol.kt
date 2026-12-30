@@ -47,11 +47,12 @@ data class AgentQso(
         val upperMode = mode.uppercase()
         if (upperMode == "FT4" || upperMode == "FST4") { field("mode", "MFSK"); field("submode", upperMode) } else field("mode", upperMode)
         field("rst_sent", rstSent); field("rst_rcvd", rstRcvd)
-        val localTime = ZoneId.systemDefault()
-        field("qso_date", DateTimeFormatter.ofPattern("yyyyMMdd").withZone(localTime).format(on))
-        field("time_on", DateTimeFormatter.ofPattern("HHmmss").withZone(localTime).format(on))
-        field("qso_date_off", DateTimeFormatter.ofPattern("yyyyMMdd").withZone(localTime).format(off))
-        field("time_off", DateTimeFormatter.ofPattern("HHmmss").withZone(localTime).format(off))
+        // ADIF times are UTC, and the desktop HAMLOG Agent sends UTC as well.
+        val utc = ZoneOffset.UTC
+        field("qso_date", DateTimeFormatter.ofPattern("yyyyMMdd").withZone(utc).format(on))
+        field("time_on", DateTimeFormatter.ofPattern("HHmmss").withZone(utc).format(on))
+        field("qso_date_off", DateTimeFormatter.ofPattern("yyyyMMdd").withZone(utc).format(off))
+        field("time_off", DateTimeFormatter.ofPattern("HHmmss").withZone(utc).format(off))
         field("band", band()); field("freq", "%.6f".format(java.util.Locale.US, frequencyHz / 1_000_000.0))
         field("station_callsign", myCall); field("my_gridsquare", myGrid); field("tx_pwr", power)
         field("comment", comments); field("name", name); field("operator", operator)
@@ -78,8 +79,8 @@ object WsjtxPacketParser {
         require(schema in 2..3)
         require(buffer.int == QSO_LOGGED)
         val reader = QtReader(buffer)
-        reader.string() // WSJT-X instance id
-        val off = reader.dateTime()
+        val isJtdx = reader.string().orEmpty().contains("JTDX", ignoreCase = true)
+        val off = reader.dateTime(isJtdx)
         val call = reader.string().orEmpty()
         val grid = reader.string().orEmpty()
         val frequency = buffer.long
@@ -89,7 +90,7 @@ object WsjtxPacketParser {
         val power = reader.string()
         val comments = reader.string()
         val name = reader.string()
-        val on = reader.dateTime()
+        val on = reader.dateTime(isJtdx)
         val operator = reader.string()
         val myCall = reader.string().orEmpty()
         val myGrid = reader.string()
@@ -113,20 +114,16 @@ object WsjtxPacketParser {
             return String(value, Charsets.UTF_8)
         }
 
-        fun dateTime(): Instant {
+        fun dateTime(isJtdx: Boolean): Instant {
             require(buffer.remaining() >= 13)
             val julianDay = buffer.long
             val millis = buffer.int.toLong()
             val timeSpec = buffer.get().toInt() and 0xff
             require(timeSpec == 0 || timeSpec == 1)
             require(millis in 0 until MILLIS_PER_DAY)
-        // WSJT-X sends local wall time with LocalTime (0), UTC with UTC (1).
-        // JTDX's LocalTime is also a local wall time, as in the desktop agent.
-        val zone = when (timeSpec) {
-            0 -> ZoneId.systemDefault()
-            1 -> ZoneOffset.UTC
-            else -> error("Unsupported WSJT-X time spec $timeSpec")
-        }
+            // LocalTime (0) is local wall time in WSJT-X, but JTDX puts UTC there under the same
+            // marker; the desktop agent makes the same exception. UTC (1) is always UTC.
+            val zone = if (timeSpec == 0 && !isJtdx) ZoneId.systemDefault() else ZoneOffset.UTC
             return LocalDate.ofEpochDay(julianDay - 2_440_588L).atStartOfDay(zone).toInstant().plusMillis(millis)
         }
     }
